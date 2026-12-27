@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/serve/usage_counts.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
+#include "residency_upload.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -106,17 +107,10 @@ bool resident_spare_swaps(basalt::core::FileExpertSource& src, const std::vector
 
 // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
 void Engine::res_upload() {
-    if (d_res != nullptr) {
-        const cudaError_t err = res_put(d_res);   // log-only: the uploads' control flow is unchanged
-        if (err != cudaSuccess)
-            basalt::log::warn("basalt serve", "the CUDA0 residency upload failed: %s", cudaGetErrorString(err));
-    }
+    if (d_res != nullptr) upload_residency_or_stop(0, d_res, res_put, cudaGetErrorString);
     for (auto& st : stages) {
         const basalt::core::OnDevice on(st->dev);
-        const cudaError_t err = res_put(st->d_res);
-        if (err != cudaSuccess)
-            basalt::log::warn("basalt serve", "a stage's residency upload failed (device %d): %s", (int) st->dev,
-                              cudaGetErrorString(err));
+        upload_residency_or_stop(st->dev, st->d_res, res_put, cudaGetErrorString);
     }
 }
 
