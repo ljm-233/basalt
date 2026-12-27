@@ -111,11 +111,11 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
         return false;
     }
 
-    const int64_t rows = (int64_t) s.n_head_kv * (int64_t) s.page_size;
-    if (fmt == kKvQ4 && (s.head_dim != 256 || s.page_size != 4 || s.n_head_kv <= 0)) {
+    if (fmt == kKvQ4 && (s.head_dim != 256 || s.page_size != 4 || s.n_head_kv != 2)) {
         err = "kv_disk: unsupported QSA page geometry";
         return false;
     }
+    const int64_t rows = (int64_t) s.n_head_kv * (int64_t) s.page_size;
     const int half_codes = (int) kv_disk_plane_bytes(s, fmt);
     const int scale_elems = fmt == kKvInt8 ? (int) (rows * ((int64_t) s.head_dim / KV_Q8_GROUP)) : 0;
     const int half_scales = scale_elems * (int) sizeof(uint16_t);
@@ -826,6 +826,10 @@ KvDiskBytes KvDiskBacking::actual_bytes() const {
 
 bool KvDiskBacking::truncate_backing_for_test(uint64_t bytes, std::string& err) {
     return file_.truncate(bytes, err);
+}
+
+bool KvDiskBacking::read_backing_for_test(uint64_t offset, void* buffer, uint64_t bytes, std::string& err) {
+    return file_.read_all(offset, buffer, bytes, err);
 }
 
 void KvDiskBacking::note_ring_copies(uint64_t n) {

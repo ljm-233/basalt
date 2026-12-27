@@ -14,9 +14,11 @@
 #include "kv_stream_selection.hpp"
 
 #include "basalt/models/qwen4exp/shape.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
+#include <array>
 #include <chrono>
 #include <thread>
 
@@ -879,6 +881,231 @@ int test_failed_mixed_ring_and_disk_reuse(const std::string& dir, int fmt) {
     return bad;
 }
 
+
+// Independent packed-byte and causal visibility oracle, deliberately using literal native/physical strides.
+int test_nvfp4_records(const std::string& dir) {
+    constexpr int64_t pages = 12, ring_pages = 4, plane = 1152, record = 4096, row = 144, nq = 2;
+    const int saved = q4::shape_index();
+    q4::active_shape_index_ref() = q4::kA3bShape;
+    k::QsaShapes s = k::qsa_real_shapes();
+    s.n_head = 16;
+    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    k::KvDiskBacking disk;
+    std::string err;
+    int bad = 0;
+    auto check = [&](bool ok, const char* what) {
+        if (!ok) {
+            std::fprintf(stderr, "  NVFP4 records: %s (%s)\n", what, err.c_str());
+            ++bad;
+        }
+        return ok;
+    };
+    auto invalid = s;
+    invalid.n_head_kv = (int64_t{1} << 58) + 2;
+    if (!check(!disk.init(dir, 2, pages, invalid, err, ring_pages, 3, k::kKvQ4), "geometry overflow rejected")) {
+        q4::active_shape_index_ref() = saved;
+        return 1;
+    }
+    err.clear();
+    if (!check(disk.init(dir, 2, pages, s, err, ring_pages, 3, k::kKvQ4), "init")) {
+        q4::active_shape_index_ref() = saved;
+        return 1;
+    }
+
+    Pools refs[2], rings[2], stage, slots;
+    std::vector<uint8_t> want[2][2];
+    int32_t* ident = dalloc<int32_t>(pages);
+    int32_t* ids = dalloc<int32_t>(nq * cap);
+    int32_t* steps = dalloc<int32_t>(nq * k::kStepCount);
+    uint32_t* mask = dalloc<uint32_t>(1);
+    const auto scratch_bytes = k::qsa_prompt_union_scratch_bytes(nq);
+    auto* scratch = dalloc<uint8_t>(scratch_bytes);
+    const size_t qrow = s.n_head * s.head_dim;
+    auto* q = dalloc<uint16_t>(nq * qrow);
+    auto* q_full = dalloc<uint16_t>(nq * qrow * 2);
+    auto* out = dalloc<uint16_t>(nq * qrow);
+    auto* kc = dalloc<float>(512);
+    auto* vc = dalloc<float>(512);
+    auto map = alloc_map(pages, 1024);
+    stage.alloc(pages, s, false, 0, k::kKvQ4);
+    slots.alloc(1024, s, false, 0, k::kKvQ4);
+    int32_t table[pages];
+    for (int i = 0; i < pages; ++i) table[i] = i;
+    ck(cudaMemcpy(ident, table, sizeof table, cudaMemcpyHostToDevice), "records identity");
+
+    auto raw_equals = [&](int layer, int block) {
+        alignas(4096) std::array<uint8_t, record> raw{};
+        if (!disk.read_backing_for_test((layer * pages + block) * record, raw.data(), raw.size(), err)) return false;
+        for (int v = 0; v < 2; ++v)
+            if (std::memcmp(raw.data() + v * plane, want[layer][v].data() + block * plane, plane)) return false;
+        return std::all_of(raw.begin() + 2 * plane, raw.end(), [](uint8_t b) { return b == 0; });
+    };
+    for (int l = 0; l < 2; ++l) {
+        refs[l].alloc(pages, s, false, 0, k::kKvQ4);
+        rings[l].alloc(ring_pages, s, true, ring_pages, k::kKvQ4);
+        for (int v = 0; v < 2; ++v) {
+            auto& p = want[l][v];
+            p.resize(pages * plane);
+            for (size_t i = 0; i < p.size(); ++i) {
+                const unsigned salt = l * 61 + v * 13 + i / plane * 19 + i / 18;
+                p[i] = i % 18 < 2 ? uint8_t(0x28 + (salt + i % 18) % 20) : uint8_t((salt * 7 + i) % 251);
+            }
+            ck(cudaMemcpy(v ? refs[l].v_bytes() : refs[l].k_bytes(), p.data(), p.size(), cudaMemcpyHostToDevice),
+               "records native bytes");
+        }
+        if (!check(rings[l].register_layer(disk, l, err), "register layer")) break;
+        auto src = refs[l].attn(ident);
+        if (!check(disk.flush_from_stage(l, src, 0, 3, nullptr, err), "write prefix")) break;
+        // A synchronous flush receives a shifted stage view, unlike begin_flush_from_stage.
+        src.k_q4 += 3 * plane;
+        src.v_q4 += 3 * plane;
+        if (!check(disk.flush_from_stage(l, src, 3, pages - 3, nullptr, err), "write nonzero-page subview")) break;
+    }
+    if (!bad) {
+        for (int l = 0; l < 2; ++l)
+            for (int b = 0; b < pages; ++b)
+                check(raw_equals(l, b), "independent layer/block payload and zero padding");
+        check(disk.counters().bytes_written == 2 * pages * record, "physical write bytes");
+    }
+
+    // Two queries share some blocks, but not their cells. Gap page 2 may be read; unused cells must never contribute.
+    std::vector<int32_t> hi(nq * cap, -1), hs(nq * k::kStepCount, 0);
+    for (int t = 0; t < nq; ++t) {
+        hi[t * cap] = 4 + t;
+        hi[t * cap + 1] = 12 + t;
+        hi[t * cap + 2] = 36 + t;
+        k::qsa_step_fill(hs.data() + t * k::kStepCount, 44 + t, s);
+        hs[t * k::kStepCount + k::kStepWidth] = 3;
+    }
+    auto upload_sel = [&]() {
+        ck(cudaMemcpy(ids, hi.data(), hi.size() * 4, cudaMemcpyHostToDevice), "records ids");
+        ck(cudaMemcpy(steps, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice), "records steps");
+    };
+    upload_sel();
+    auto fill = [&](uint16_t* ptr, size_t n) {
+        std::vector<uint16_t> h(n, 0x3f80); // BF16 1
+        ck(cudaMemcpy(ptr, h.data(), n * 2, cudaMemcpyHostToDevice), "records query");
+    };
+    fill(q, nq * qrow);
+    fill(q_full, nq * qrow * 2);
+    auto prompt = [&](const Pools& p) {
+        std::vector<uint16_t> y(nq * qrow);
+        ck(cudaMemset(out, 0xff, y.size() * 2), "records output poison");
+        if (check(k::qsa_prompt_attn_union_bf16(q, p.attn(ident), ids, steps, cap, s, q_full, out, nq,
+                                                scratch, scratch_bytes, nullptr), "prompt union launched"))
+            ck(cudaMemcpy(y.data(), out, y.size() * 2, cudaMemcpyDeviceToHost), "records prompt output");
+        return y;
+    };
+    auto poison_cell = [&](int pos) {
+        for (int h = 0; h < 2; ++h) {
+            const size_t off = ((pos / 4) * 2 + h) * 4 * row + pos % 4 * row;
+            ck(cudaMemset(stage.k_bytes() + off, 0x66, row), "records unused K");
+            ck(cudaMemset(stage.v_bytes() + off, 0x66, row), "records unused V");
+        }
+    };
+    if (!bad) {
+        const auto before = disk.counters();
+        ck(cudaMemset(stage.k_bytes(), 0x5a, pages * plane), "records stage poison K");
+        ck(cudaMemset(stage.v_bytes(), 0x5a, pages * plane), "records stage poison V");
+        if (check(disk.stage_selected(0, stage.attn(ident), slots.attn(nullptr), pages, nq, cap, ids, steps,
+                                      mask, nullptr, err), "selected stage")) {
+            check(disk.counters().bytes_read - before.bytes_read == 4 * record, "selected plus gap physical bytes");
+            const auto native = prompt(refs[0]);
+            check(std::all_of(native.begin(), native.end(), [](uint16_t b) { return (b & 0x7c00) != 0x7c00; }) &&
+                  std::any_of(native.begin(), native.end(), [](uint16_t b) { return (b & 0x7fff) != 0; }),
+                  "finite nonzero native attention");
+            check(prompt(stage) == native, "selected prompt attention bitwise");
+            for (int p = 0; p < pages * 4; ++p)
+                if (std::find(hi.begin(), hi.end(), p) == hi.end()) poison_cell(p);
+            check(prompt(stage) == native, "unused and gap cells excluded");
+            poison_cell(5); poison_cell(13); poison_cell(37);
+            const auto changed = prompt(stage);
+            check(std::equal(native.begin(), native.begin() + qrow, changed.begin()) &&
+                  !std::equal(native.begin() + qrow, native.end(), changed.begin() + qrow),
+                  "other query poison excluded, owning query changes");
+        }
+    }
+
+    if (!bad) {
+        // Make the old generation resident, then rewind into its partial page.
+        k::kv_stream_resolve_disk(map, slots.attn(map.page_table), rings[0].dev, disk.dev_for_layer(0), 0,
+                                  ids, steps, 1, cap, s, nullptr);
+        ck(cudaDeviceSynchronize(), "records old resident");
+        bool rewound = false;
+        check(disk.prepare_decode_pos(38, 4, rewound, err) && rewound &&
+              disk.flushed_blocks(0) == 9 && disk.flushed_blocks(1) == 9, "partial rewind");
+        // As Verifier::run_begin does after prepare_decode_pos reports rewound.
+        check(k::kv_stream_reset(map, nullptr), "reset stale resident map");
+        std::vector<float> hk(512, 0.75f), hv(512, -1.25f);
+        ck(cudaMemcpy(kc, hk.data(), hk.size() * 4, cudaMemcpyHostToDevice), "records append K");
+        ck(cudaMemcpy(vc, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice), "records append V");
+        for (int p = 38; p <= 39; ++p) {
+            k::qsa_step_fill(hs.data(), p, s);
+            upload_sel();
+            refs[0].append_step(ident, steps, kc, vc, s, nullptr);
+            slots.append_step(map.page_table, steps, kc, vc, s, &rings[0].dev);
+        }
+        ck(cudaDeviceSynchronize(), "records append complete");
+        bool different = false;
+        for (int v = 0; v < 2; ++v) {
+            std::array<uint8_t, plane> p{};
+            ck(cudaMemcpy(p.data(), (v ? refs[0].v_bytes() : refs[0].k_bytes()) + 9 * plane,
+                          p.size(), cudaMemcpyDeviceToHost), "records new native page");
+            auto* previous = want[0][v].data() + 9 * plane;
+            for (int h = 0; h < 2; ++h)
+                check(!std::memcmp(previous + h * 4 * row, p.data() + h * 4 * row, 2 * row),
+                      "rewind kept earlier cells");
+            different = different || std::memcmp(previous, p.data(), p.size()) != 0;
+            std::copy(p.begin(), p.end(), previous);
+        }
+        check(different, "reappended page differs");
+        k::qsa_step_fill(hs.data(), 39, s);
+        hs[k::kStepWidth] = 4;
+        for (int i = 0; i < 4; ++i) hi[i] = 36 + i;
+        upload_sel();
+        auto resolve_new = [&]() {
+            k::kv_stream_resolve_disk(map, slots.attn(map.page_table), rings[0].dev, disk.dev_for_layer(0), 0,
+                                      ids, steps, 1, cap, s, nullptr);
+            ck(cudaDeviceSynchronize(), "records new resident");
+            int32_t slot = -1;
+            ck(cudaMemcpy(&slot, map.page_table + 9, 4, cudaMemcpyDeviceToHost), "records new slot");
+            if (!check(slot >= 0 && slot < map.n_slots, "new slot exists")) return;
+            for (int v = 0; v < 2; ++v) {
+                std::array<uint8_t, plane> p{};
+                ck(cudaMemcpy(p.data(), (v ? slots.v_bytes() : slots.k_bytes()) + slot * plane,
+                              p.size(), cudaMemcpyDeviceToHost), "records resolved page");
+                check(!std::memcmp(p.data(), want[0][v].data() + 9 * plane, plane), "new generation bytes");
+            }
+            check(!disk.has_error() && !k::wait_abort_code(), "new generation no error");
+        };
+        const auto rd0 = disk.counters().bytes_read;
+        resolve_new();
+        check(disk.counters().bytes_read == rd0, "partial rewind served from ring");
+        check(disk.flush_committed(0, 10, err) && raw_equals(0, 9), "new generation disk payload and padding");
+        check(raw_equals(1, 9), "other layer unchanged");
+        check(k::kv_stream_reset(map, nullptr), "reset after flush");
+        resolve_new();
+        check(disk.counters().bytes_read == rd0 + record, "new generation reloaded from disk");
+        // Full 2304-byte payload is present, but the final physical record is truncated in its padding.
+        check(disk.truncate_backing_for_test((pages + 8) * record + 2 * plane, err), "truncate padding");
+        check(!disk.stage_to_device(1, stage.attn(ident), 9, nullptr, err, 8) && disk.has_error(),
+              "short padding read rejected");
+    }
+    disk.release();
+    free_map(map);
+    for (void* p : {(void*) ident, (void*) ids, (void*) steps, (void*) mask, (void*) scratch, (void*) q,
+                    (void*) q_full, (void*) out, (void*) kc, (void*) vc}) cudaFree(p);
+    for (auto& p : refs) p.free_all();
+    for (auto& p : rings) p.free_all();
+    stage.free_all();
+    slots.free_all();
+    k::wait_abort_clear();
+    q4::active_shape_index_ref() = saved;
+    std::printf("  NVFP4 independent raw pages, selected prompt, rewind/reappend and padding short read: %s\n",
+                bad ? "FAIL" : "PASS");
+    return bad;
+}
+
 int main() {
     k::wait_abort_clear();
     const std::string dir = basalt::platform::temp_dir() + "/basalt_kv_disk_parity";
@@ -897,6 +1124,7 @@ int main() {
         bad += test_failed_read_aborts(dir, fmt);
         bad += test_failed_mixed_ring_and_disk_reuse(dir, fmt);
     }
+    bad += test_nvfp4_records(dir);
     std::printf("%s\n", bad == 0 ? "PASS" : "FAIL");
     return bad == 0 ? 0 : 1;
 }

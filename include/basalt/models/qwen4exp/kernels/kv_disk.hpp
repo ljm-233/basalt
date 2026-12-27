@@ -256,6 +256,8 @@ public:
     KvDiskBytes actual_bytes() const;
     /// Test helper: truncates the open backing file handle (works with delete-on-close / unlinked files).
     bool truncate_backing_for_test(uint64_t bytes, std::string& err);
+    /// Test helper: reads raw aligned file records without the pack/unpack path.
+    bool read_backing_for_test(uint64_t offset, void* buffer, uint64_t bytes, std::string& err);
 
     /// Internal: called by `kv_stream_resolve_disk` on ring-only copies if tracked, or test accounting.
     void note_ring_copies(uint64_t n);
