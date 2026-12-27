@@ -561,6 +561,14 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     return true;
 }
 
+bool FileExpertSource::mapped_cache_hot(int64_t layer, int64_t expert, uint64_t& bytes) const {
+    bytes = 0;
+    const auto* view = mapped_blob(layer, expert);
+    if (!view || resident_blob(layer, expert)) return false;
+    bytes = blob_bytes_at(layer, expert);
+    return platform::in_memory(view, bytes);
+}
+
 bool FileExpertSource::file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const {
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr || fd_ < 0) return false;

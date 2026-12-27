@@ -262,6 +262,9 @@ public:
     /// `fill_slot_queued` for a list of (layer * n_expert + expert, slot): the blobs that left RAM are read side by side
     /// first, so no copy waits for its pages one fault at a time.  `src` keeps its blobs in place during the call.
     bool refill_queued(ExpertSource& src, const std::vector<std::pair<int32_t, int32_t>>& fills, std::string& err);
+    /// Same return, optionally accumulating wall time spent inside platform::bring_in.
+    bool refill_queued(ExpertSource& src, const std::vector<std::pair<int32_t, int32_t>>& fills,
+                       std::string& err, double* bring_ms);
     bool sync_queued(std::string& err);
 
     /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS

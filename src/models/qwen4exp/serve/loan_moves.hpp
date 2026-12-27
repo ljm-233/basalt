@@ -20,6 +20,27 @@ namespace basalt::models::qwen4exp::serve {
 /// A residency-table entry the prompt path borrowed: (layer * n_expert + expert, cache slot).
 using LentEntry = std::pair<int32_t, int32_t>;
 
+/// Only independent destinations may be reordered. Never probe malformed loans or mutate the publication list.
+/// An empty result keeps the caller's original issue order and error handling.
+template <class Hot>
+std::vector<LentEntry> hot_loan_order(const std::vector<LentEntry>& lent, size_t experts, size_t slots, Hot hot) {
+    if (lent.empty()) return {};
+    std::vector<uint8_t> seen(experts), used(slots);
+    for (const auto& [id, slot] : lent) {
+        if ((size_t) id >= experts || (size_t) slot >= slots || seen[id] || used[slot]) return {};
+        seen[id] = used[slot] = 1;
+    }
+    std::vector<LentEntry> order;
+    order.reserve(lent.size());
+    for (const auto& entry : lent) {
+        if (hot(entry.first)) order.push_back(entry);
+        else seen[entry.first] = 0;
+    }
+    for (const auto& entry : lent)
+        if (!seen[entry.first]) order.push_back(entry);
+    return order;
+}
+
 /// A loan that does not cover the next one, laid out from slot `first`: `again` holds the entries the next loan takes
 /// again (their slots still hold the prompt path's buffers), `back` the ones it gives back (refilled now).
 struct LoanSplit {

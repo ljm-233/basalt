@@ -24,7 +24,8 @@ public:
     friend class Engine;
 
 private:
-    bool refill_issue(PfPart& p, std::string& e, bool assign = true);
+    bool refill_issue(PfPart& p, std::string& e, bool assign = true,
+                      const std::vector<LentEntry>* order = nullptr, double* bring_ms = nullptr);
     bool refill_wait(PfPart& p, std::string& e);
     bool refill_one(PfPart& p, std::string& e);
     void free_own(PfPart& p);

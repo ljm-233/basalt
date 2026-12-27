@@ -161,6 +161,23 @@ Cache random_cache(int32_t layers, int32_t n, int32_t slots) {
 }  // namespace
 
 int main() {
+    // Probe once, preserve both subsequences and never change the publication list.
+    {
+        using Loan = std::vector<LentEntry>;
+        const Loan original = {{5, 0}, {4, 3}, {1, 2}, {2, 1}};
+        Loan loan = original;
+        CHECK(hot_loan_order(loan, 6, 4, [](int) { return true; }) == original);
+        CHECK(hot_loan_order(loan, 6, 4, [](int) { return false; }) == original);
+        int probes = 0;
+        const auto mixed = hot_loan_order(loan, 6, 4, [&](int id) { ++probes; return id % 2 == 0; });
+        CHECK(mixed == Loan({{4, 3}, {2, 1}, {5, 0}, {1, 2}}));
+        CHECK(probes == 4 && loan == original);
+        for (const Loan& bad : {Loan{}, Loan{{1, 0}, {1, 1}}, Loan{{1, 0}, {2, 0}},
+                                Loan{{-1, 0}}, Loan{{6, 0}}, Loan{{1, -1}}, Loan{{1, 4}}}) {
+            CHECK(hot_loan_order(bad, 6, 4, [&](int) { ++probes; return true; }).empty());
+        }
+        CHECK(probes == 4);
+    }
     // the split: the entries the next loan takes again, and the rest, in their order
     {
         const std::vector<LentEntry> lent = {{3, 90}, {7, 40}, {1, 75}, {9, 60}};

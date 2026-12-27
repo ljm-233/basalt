@@ -11,6 +11,7 @@
 #include "basalt/core/vmm.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <limits>
@@ -656,6 +657,11 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
 
 bool ExpertCache::refill_queued(ExpertSource& src, const std::vector<std::pair<int32_t, int32_t>>& fills,
                                 std::string& err) {
+    return refill_queued(src, fills, err, nullptr);
+}
+
+bool ExpertCache::refill_queued(ExpertSource& src, const std::vector<std::pair<int32_t, int32_t>>& fills,
+                                std::string& err, double* bring_ms) {
     constexpr uint64_t kBatch = 256ull << 20;   // a batch is copied before the next pages come in and can push it out
     const auto& lay = kernels::cpu::expert_layout();
     for (size_t from = 0, to = 0; from < fills.size(); from = to) {
@@ -667,7 +673,10 @@ bool ExpertCache::refill_queued(ExpertSource& src, const std::vector<std::pair<i
             if (src.resident_blob(layer, expert) == nullptr) mapped.push_back(blobs.back());
             bytes += blobs.back().bytes;
         }
+        using Clock = std::chrono::steady_clock;
+        const auto start = bring_ms ? Clock::now() : Clock::time_point{};
         platform::bring_in(mapped);
+        if (bring_ms) *bring_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         for (size_t k = from; k < to; ++k) {
             const platform::ViewRange& b = blobs[k - from];
             if (!fill_slot_queued(fills[k].second, (const uint8_t*) b.p, err, (int64_t) b.bytes)) return false;

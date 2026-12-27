@@ -441,6 +441,8 @@ public:
     void advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const override;
     bool pinned(int64_t layer, int64_t expert) const override;
     bool file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const override;
+    /// Probe without counting a blob read. Zero bytes for a RAM copy or unavailable file extent.
+    bool mapped_cache_hot(int64_t layer, int64_t expert, uint64_t& bytes) const;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     bool pcie_layer(int64_t layer) const override;
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;

@@ -11,6 +11,7 @@
 #include "slot_read.hpp"
 #include "tp_prompt_coord.hpp"
 
+#include <chrono>
 #include <system_error>
 #include <unordered_set>
 
@@ -77,9 +78,10 @@ struct Engine::LoanEvents {
 // its own cache and its own device - a slot refilled into the wrong cache would leave that stage's cache
 // holding an expert it does not own, which is silent and produces plausible tokens.
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
-bool PromptRead::refill_issue(PfPart& p, std::string& e, bool assign) {
+bool PromptRead::refill_issue(PfPart& p, std::string& e, bool assign,
+                              const std::vector<LentEntry>* order, double* bring_ms) {
     const basalt::core::OnDevice on(p.dev);
-    if (!p.cache->refill_queued(*rt_.srcp, p.lent, e)) return false;
+    if (!p.cache->refill_queued(*rt_.srcp, order ? *order : p.lent, e, bring_ms)) return false;
     if (assign)
         for (const auto& [i, slot] : p.lent) rt_.host_res[(size_t) i] = slot;
     return true;
@@ -102,7 +104,39 @@ bool PromptRead::refill_one(PfPart& p, std::string& e) {
         ov_copied = false;
         return true;
     }
-    return refill_issue(p, e) && refill_wait(p, e);
+    static const bool first = basalt::core::exp_flag("refill_hot_first") == 1;
+    static const bool stats = basalt::core::exp_flag("refill_hot_stats") == 1;
+    if ((!first && !stats) || rt_.o.gpus.mode != basalt::program::GpuMode::One || rt_.g.n_expert <= 0 ||
+        rt_.pf_parts.size() != 1 || p.cache != &rt_.xcache || rt_.srcp != &rt_.src)
+        return refill_issue(p, e) && refill_wait(p, e);
+
+    // Snapshot before the first bring_in can evict later batches. A probe is not a physical I/O counter.
+    using Clock = std::chrono::steady_clock;
+    using Ms = std::chrono::duration<double, std::milli>;
+    const auto start = stats ? Clock::now() : Clock::time_point{};
+    uint64_t hot = 0, cold = 0;
+    size_t unmapped = 0;
+    bool missing = false;
+    const auto order = hot_loan_order(p.lent, rt_.host_res.size(), p.cache->slots(), [&](int32_t id) {
+        uint64_t bytes;
+        const bool ready = rt_.src.mapped_cache_hot(id / rt_.g.n_expert, id % rt_.g.n_expert, bytes);
+        if (!bytes) {
+            ++unmapped;
+            if (!rt_.src.resident_blob(id / rt_.g.n_expert, id % rt_.g.n_expert)) missing = true;
+        }
+        (ready ? hot : cold) += bytes;
+        return ready;
+    });
+    if (missing || order.empty() || (!hot && !cold)) return refill_issue(p, e) && refill_wait(p, e);
+    const double scan_ms = stats ? Ms(Clock::now() - start).count() : 0;
+    double bring_ms = 0;
+    const bool ok = refill_issue(p, e, true, first ? &order : nullptr, stats ? &bring_ms : nullptr) && refill_wait(p, e);
+    if (stats)
+        basalt::log::info("basalt batch", "sync refill hot_first=%d slots=%zu unmapped=%zu hot_bytes=%llu "
+                          "cold_bytes=%llu scan_ms=%.3f bring_ms=%.3f return_ms=%.3f ok=%d",
+                          (int) first, order.size(), unmapped, (unsigned long long) hot, (unsigned long long) cold,
+                          scan_ms, bring_ms, Ms(Clock::now() - start).count(), (int) ok);
+    return ok;
 }
 
 // the memory a read beside the decoding slots holds its buffers in, given back: Prefill exposes no wait for the
