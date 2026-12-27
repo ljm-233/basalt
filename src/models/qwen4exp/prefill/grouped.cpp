@@ -93,6 +93,8 @@ struct TempStageSlab {
     basalt::kernels::KvDiskBacking* kv_disk = nullptr;
     uint8_t* ptr = nullptr;
     size_t bytes = 0;
+    size_t stage_budget = 0;
+    int allocation_failures = 0;
     std::vector<basalt::kernels::KvHostPools> pools;
 
     bool allocate(int dev, cudaStream_t compute_s, cudaStream_t hist_s, basalt::kernels::KvDiskBacking* disk,
@@ -116,6 +118,7 @@ struct TempStageSlab {
         }
         // Spend at most half of post-reserve free VRAM so concurrent allocations and driver pools stay comfortable.
         const size_t budget = avail_vram / 2;
+        stage_budget = budget;
         int64_t extra = std::min<int64_t>(max_extra, (int64_t) (budget / one_bytes));
         while (extra > 0) {
             const size_t need = (size_t) extra * one_bytes;
@@ -135,6 +138,7 @@ struct TempStageSlab {
                 return false;
             }
             (void) cudaGetLastError();
+            ++allocation_failures;
             extra /= 2;
         }
         return true;
@@ -454,11 +458,20 @@ struct RbPingPong {
 
 bool Prefill::Run::execute_grouped(bool& handled) {
     handled = false;
-    if (!first_stage || owner.next_ != nullptr || owner.on_stage_chunk || owner.keep_last_ || m.tp_sync != nullptr)
+    auto skip = [&](const char* reason) {
+        if (ss.kv_disk && n > chunk_len(0))
+            basalt::log::info("basalt prefill", "disk grouping off: disk_grouped=0 tokens=%lld chunk=%lld gate=%s (not planned)",
+                              (long long) n, (long long) m.T, reason);
         return true;
-    if (g.n_qsa_layers() <= 0 || ss.qsa_states == nullptr) return true;
+    };
+    if (!first_stage) return skip("not_first_stage");
+    if (owner.next_ != nullptr) return skip("next_stage");
+    if (owner.on_stage_chunk) return skip("stage_callback");
+    if (owner.keep_last_) return skip("keep_last");
+    if (m.tp_sync != nullptr) return skip("tensor_parallel");
+    if (g.n_qsa_layers() <= 0 || ss.qsa_states == nullptr) return skip("no_qsa");
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
-    if (q0.kv_mode != 1) return true;
+    if (q0.kv_mode != 1) return skip("not_streaming");
     if (n <= chunk_len(0)) return true;
 
     std::vector<int64_t> chunk_c0;
@@ -473,7 +486,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     int64_t total_qsa = 0;
     for (int64_t l = LB; l < LE; ++l)
         if (core::is_qsa_layer(g, l)) ++total_qsa;
-    if (total_qsa <= 0) return true;
+    if (total_qsa <= 0) return skip("no_qsa_in_range");
 
     const int fmt = core::qsa_kv_format(q0);
     const bool disk_kv = q0.kv_disk != nullptr;
@@ -492,7 +505,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     }
     const int64_t qsa_per_group = 1 + (int64_t) temp_slab.pools.size();
     const std::vector<LayerGroup> groups = build_layer_groups(LB, LE, g.qsa_interval, qsa_per_group);
-    if (groups.empty()) return true;
+    if (groups.empty()) return skip("no_groups");
 
     // Identify drafter tap slots populated in groups before the final group so they can be preserved per chunk.
     std::vector<int64_t> tap_group;
@@ -535,25 +548,64 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     pin.host_budget_bytes = budget;
 
     GroupedPlan plan = plan_layer_grouped(pin);
-    if (!plan.use_grouped) return true;
-
     HostBuf host_rb;
     HostBuf host_taps;
+    const uint64_t initial_budget = budget;
+    int host_failures = 0;
+    const char* refused = "none";
+    auto rejection = [&]() {
+        if (!pin.kv_block_bytes || pin.page_size <= 0 || (groups.size() > 1 && !rb_row_bytes))
+            return "invalid_geometry";
+        if (!plan.windows.empty()) return "cost";
+        if (!pin.host_budget_bytes) return "zero_budget";
+        // The planner retains the maximum width when it discards a singleton-only partition.
+        return plan.max_win_chunks == 1 ? "singleton_windows" : "chunk_over_budget";
+    };
+    auto report = [&](const char* reason, const char* overlap) {
+        if (!disk_kv) return;
+        const bool enabled = reason == nullptr;
+        const auto emit = !enabled && host_failures ? basalt::log::warn : basalt::log::info;
+        emit("basalt prefill",
+             "%s: %lld tokens in %zu chunks, %zu super-window(s), %zu group(s) "
+             "(%lld QSA/group, %.1f MiB host Rb, %.1f MiB temp VRAM stage) "
+             "disk_grouped=%d reason=%s chunk=%lld max_win_chunks=%zu avail_mib=%llu "
+             "host_budget_mib=%llu plan_budget_mib=%.3f est_kv_saved_ms=%.3f est_rb_ms=%.3f "
+             "host_failures=%d refused=%s stage_budget_mib=%.1f stage_oom=%d rb_overlap=%s",
+             enabled ? "layer-grouped prefill" : "disk grouping off", (long long) n, chunk_lens.size(),
+             plan.windows.size(), groups.size(), (long long) qsa_per_group,
+             (double) (host_rb.bytes + host_taps.bytes) / 1048576.0, (double) temp_slab.bytes / 1048576.0,
+             (int) enabled, enabled ? "selected" : reason, (long long) m.T, plan.max_win_chunks,
+             (unsigned long long) avail_mib, (unsigned long long) (initial_budget >> 20),
+             (double) pin.host_budget_bytes / 1048576.0,
+             plan.windows.empty() ? -1.0 : plan.est_kv_saved_ms, plan.windows.empty() ? -1.0 : plan.est_rb_ms,
+             host_failures, refused, (double) temp_slab.stage_budget / 1048576.0, temp_slab.allocation_failures, overlap);
+    };
+    if (!plan.use_grouped) {
+        report(rejection(), "n/a");
+        return true;
+    }
+
     if (groups.size() > 1) {
         while (true) {
             const size_t rb_bytes = (size_t) plan.max_win_tokens * (size_t) rb_row_bytes;
             const size_t tap_bytes = (size_t) plan.max_win_chunks * (size_t) tap_bytes_per_chunk;
             if (host_rb.alloc(rb_bytes) && host_taps.alloc(tap_bytes)) break;
+            ++host_failures;
+            refused = host_rb.data == nullptr && rb_bytes > 0 ? "rb" : "taps";
             host_rb.reset();
             host_taps.reset();
             budget /= 2;
             if (budget < 2 * (size_t) m.T * rb_row_bytes + 2 * tap_bytes_per_chunk) {
-                basalt::log::warn("basalt prefill", "layer-grouped prefill: host RAM allocation refused; using chunk-major");
+                if (disk_kv) report("allocation_retry_below_floor", "n/a");
+                else basalt::log::warn("basalt prefill", "layer-grouped prefill: host RAM allocation refused; using chunk-major");
                 return true;
             }
             pin.host_budget_bytes = budget;
             plan = plan_layer_grouped(pin);
-            if (!plan.use_grouped || plan.windows.empty()) return true;
+            if (!plan.use_grouped || plan.windows.empty()) {
+                report(rejection(), "n/a");
+                return true;
+            }
         }
     }
 
@@ -597,6 +649,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
 
     RbPingPong ping_pong;
     const bool pp_ready = groups.size() > 1 && ping_pong.init(m.device, m.cs, rb_base, rb_upper, &prefaulter, err);
+    if (disk_kv) report(nullptr, groups.size() == 1 ? "n/a" : pp_ready ? "ready" : err.c_str());
     if (!pp_ready) err.clear();
 
     // Build reusable stage-pool vector [m.stage, temp_slab.pools[0], ...].
@@ -606,12 +659,14 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     for (const auto& sp : temp_slab.pools) stage_slots.push_back(sp);
 
     handled = true;
-    basalt::log::info("basalt prefill",
-                      "layer-grouped prefill: %lld tokens in %zu chunks, %zu super-window(s), %zu group(s) "
-                      "(%lld QSA/group, %.1f MiB host Rb, %.1f MiB temp VRAM stage)",
-                      (long long) n, chunk_lens.size(), plan.windows.size(), groups.size(), (long long) qsa_per_group,
-                      (double) (host_rb.bytes + host_taps.bytes) / 1048576.0,
-                      (double) temp_slab.bytes / 1048576.0);
+    if (!disk_kv) {
+        basalt::log::info("basalt prefill",
+                          "layer-grouped prefill: %lld tokens in %zu chunks, %zu super-window(s), %zu group(s) "
+                          "(%lld QSA/group, %.1f MiB host Rb, %.1f MiB temp VRAM stage)",
+                          (long long) n, chunk_lens.size(), plan.windows.size(), groups.size(), (long long) qsa_per_group,
+                          (double) (host_rb.bytes + host_taps.bytes) / 1048576.0,
+                          (double) temp_slab.bytes / 1048576.0);
+    }
 
     for (const SuperWindow& win : plan.windows) {
         const size_t w_chunks = win.chunk_end - win.chunk_begin;
