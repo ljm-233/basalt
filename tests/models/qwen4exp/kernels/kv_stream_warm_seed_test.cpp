@@ -426,7 +426,7 @@ int test_e2e_disk_parity(cudaStream_t st, const std::string& dir, int fmt) {
     const k::KvDiskCounters cc = d_cold.counters(), cw = d_warm.counters();
     const bool reduced = (cc.disk_reads == 560) && (cw.disk_reads < 250);
     std::printf("  e2e warm_seed + resolve_disk (%s): kv_eq=%d cold_reads=%llu warm_reads=%llu (-%.1f%%) %s\n",
-                fmt == k::kKvInt8 ? "int8" : "fp16", (int) eq, (unsigned long long) cc.disk_reads,
+                kvtest::disk_format(fmt), (int) eq, (unsigned long long) cc.disk_reads,
                 (unsigned long long) cw.disk_reads,
                 cc.disk_reads > 0 ? (1.0 - (double) cw.disk_reads / (double) cc.disk_reads) * 100.0 : 0.0,
                 (eq && reduced) ? "ok" : "FAIL");
@@ -505,7 +505,7 @@ void run_bench(cudaStream_t st, int iters) {
             ck(cudaEventDestroy(e0), "d0"); ck(cudaEventDestroy(e1), "d1");
             const double us = (sum_ms / iters) * 1000.0;
             std::printf("  fmt=%-4s ctx=%6lld | %6.1f us/call | %.1f GB/s D2D (%.2f MB moved)\n",
-                        fmt == k::kKvInt8 ? "int8" : "fp16", (long long) ctx, us, move_bytes / (us * 1e3),
+                        kvtest::disk_format(fmt), (long long) ctx, us, move_bytes / (us * 1e3),
                         move_bytes / 1e6);
         }
         free_map(m);
@@ -536,6 +536,7 @@ int main(int argc, char** argv) {
     bad += test_formats_and_invariants(st);
     bad += test_e2e_disk_parity(st, dir.string(), k::kKvInt8);
     bad += test_e2e_disk_parity(st, dir.string(), k::kKvF16);
+    bad += test_e2e_disk_parity(st, dir.string(), k::kKvQ4);
     if (do_bench) run_bench(st, iters);
     ck(cudaStreamDestroy(st), "destroy");
     std::filesystem::remove_all(dir, ec);

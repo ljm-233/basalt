@@ -1,8 +1,8 @@
-// include/basalt/models/qwen4exp/kernels/kv_disk.hpp - disk-backed extension of qwen4exp KV streaming (INT8 or FP16).
+// include/basalt/models/qwen4exp/kernels/kv_disk.hpp - disk-backed extension of qwen4exp KV streaming (INT8, NVFP4 or FP16).
 //
 // Keeps KvStreamMap + CLOCK residency unchanged on GPU, holds a small circular host ring for in-flight / recent KV
 // blocks plus compact per-block FP16 scales in RAM (INT8 only), and stores committed blocks in one shared DirectFile
-// backing store on disk: INT8 K+V code blocks (4096 B) or unquantized FP16 K+V blocks (8192 B, no scales).
+// backing store on disk: INT8 K+V code blocks (4096 B) or FP16 blocks (8192 B). NVFP4 keeps scales inline and pads each 2304 B block to 4096 B.
 #pragma once
 
 #include <atomic>
@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "basalt/models/qwen4exp/kernels/kv_disk_prefetch.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -85,11 +86,22 @@ struct KvDiskDevCtl {
     int32_t prep_failed = 0;
     int32_t wait_failed = 0;
 };
+// The ring and resident pools use the native plane stride. Only staging and DirectFile use padded pages.
+inline uint64_t kv_disk_plane_bytes(const QsaShapes& s, int fmt) {
+    const uint64_t rows = (uint64_t) s.n_head_kv * (uint64_t) s.page_size;
+    if (fmt == kKvQ4) return rows * kv_q4_bytes_per_head((int) s.head_dim);
+    return rows * (uint64_t) s.head_dim * (fmt == kKvF16 ? 2ull : 1ull);
+}
+
+inline uint64_t kv_disk_page_bytes(const QsaShapes& s, int fmt) {
+    const uint64_t bytes = 2 * kv_disk_plane_bytes(s, fmt);
+    if (fmt != kKvQ4) return bytes;
+    return (bytes + kKvDiskPageBytes - 1) / kKvDiskPageBytes * kKvDiskPageBytes;
+}
+
 inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_blocks, int64_t staging_blocks,
                                  int fmt = kKvInt8) {
-    const uint64_t elems = (uint64_t) s.n_head_kv * (uint64_t) s.page_size * (uint64_t) s.head_dim;
-    const uint64_t half_code_bytes = elems * (fmt == kKvF16 ? 2ull : 1ull);   // K (or V): 1 B/elem int8, 2 B/elem fp16
-    const uint64_t page_bytes = half_code_bytes * 2;                         // one block: K + V
+    const uint64_t page_bytes = kv_disk_page_bytes(s, fmt);
     const uint64_t scale_elems = fmt == kKvInt8
                                      ? (uint64_t) s.n_head_kv * (uint64_t) s.page_size * (uint64_t) (s.head_dim / KV_Q8_GROUP)
                                      : 0;
@@ -122,14 +134,15 @@ struct KvDiskDev {
     int32_t* miss_slots = nullptr;     ///< mapped host [staging_blocks]
     int32_t* ring_blocks = nullptr;    ///< device [staging_blocks]
     int32_t* ring_slots = nullptr;     ///< device [staging_blocks]
-    uint8_t* stage_codes = nullptr;    ///< mapped host [staging_blocks * (2 * half_code_bytes)] (INT8 codes or FP16 K+V)
+    uint8_t* stage_codes = nullptr;    ///< mapped host [staging_blocks * page_bytes] (padded K+V)
     uint16_t* stage_scales = nullptr;  ///< mapped host [staging_blocks * 2 * half_scale_elems] (int8 only)
     int64_t max_blocks = 0;
     int64_t staging_blocks = 0;
     const volatile int64_t* flushed_blocks = nullptr;   ///< mapped [1] device pointer for this layer
+    int page_bytes = 0;   ///< physical stride in stage_codes, including DirectFile padding
     int half_code_bytes = 0;
     int half_scale_bytes = 0;
-    int fmt = 0;                                       ///< kKvInt8 (codes + scales) or kKvF16 (raw fp16 K/V)
+    int fmt = 0;                                       ///< kKvInt8, kKvQ4 (NVFP4) or kKvF16
 };
 
 struct KvDiskCounters {
@@ -155,7 +168,7 @@ public:
     KvDiskBacking& operator=(const KvDiskBacking&) = delete;
 
     /// Initializes the backing file in `dir`, shared staging buffers, and the host I/O worker.
-    /// `fmt`: kKvInt8 (default; 4096 B codes + per-64 FP16 scales) or kKvF16 (unquantized; 8192 B raw FP16 K/V).
+    /// `fmt`: kKvInt8 (default; 4096 B codes + per-64 FP16 scales), kKvQ4 (packed NVFP4) or kKvF16 (8192 B).
     bool init(const std::string& dir, int n_layers, int64_t max_blocks, const QsaShapes& s, std::string& err,
               int64_t ring_blocks = kKvDiskDefaultRingBlocks, int64_t staging_blocks = kKvDiskMaxWindowBlocks,
               int fmt = kKvInt8);
@@ -302,7 +315,7 @@ private:
     int half_code_bytes_ = 0;
     int half_scale_bytes_ = 0;
     int half_scale_elems_ = 0;
-    int64_t page_bytes_ = kKvDiskPageBytes;   ///< one block: 2 * half_code_bytes_ (4096 INT8 / 8192 FP16)
+    int64_t page_bytes_ = kKvDiskPageBytes;   ///< physical disk/staging stride
     int fmt_ = kKvInt8;
 
     // Pinned mapped host allocations (CPU writes/reads via host ptr, GPU via dev ptr).

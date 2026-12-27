@@ -603,7 +603,7 @@ __global__ void disk_ring_wait_kernel(QsaAttnPools slots, KvHostPools host, KvDi
             const int64_t blk = (int64_t) d.ring_blocks[idx];
             const int64_t rblk = host.ring_blocks > 0 ? (blk % host.ring_blocks) : blk;
             const int64_t dslot = (int64_t) d.ring_slots[idx];
-            if (d.fmt == kKvF16) { kv_disk_fp16::ring_copy(slots, host, rblk, dslot, d); continue; }
+            if (d.fmt != kKvInt8) { kv_disk_raw::ring_copy(slots, host, rblk, dslot, d); continue; }
             copy_vec16(const_cast<int8_t*>(slots.k_q) + dslot * d.half_code_bytes,
                        host.k_q + rblk * d.half_code_bytes, d.half_code_bytes, (int) threadIdx.x, (int) blockDim.x);
             copy_vec16(const_cast<int8_t*>(slots.v_q) + dslot * d.half_code_bytes,
@@ -676,8 +676,8 @@ __global__ void disk_copy_staging_kernel(QsaAttnPools slots, KvDiskDev d) {
     const int half_scale_elems = d.half_scale_bytes / (int) sizeof(uint16_t);
     for (int idx = (int) blockIdx.x; idx < n_disk; idx += (int) gridDim.x) {
         const int64_t dslot = (int64_t) d.miss_slots[idx];
-        const uint8_t* src_codes = d.stage_codes + (int64_t) idx * 2 * (int64_t) d.half_code_bytes;
-        if (d.fmt == kKvF16) { kv_disk_fp16::staging_to_slot(slots, dslot, src_codes, d); continue; }
+        const uint8_t* src_codes = d.stage_codes + (int64_t) idx * (int64_t) d.page_bytes;
+        if (d.fmt != kKvInt8) { kv_disk_raw::staging_to_slot(slots, dslot, src_codes, d); continue; }
         const uint16_t* src_scales = d.stage_scales + (int64_t) idx * 2 * half_scale_elems;
         copy_vec16(const_cast<int8_t*>(slots.k_q) + dslot * d.half_code_bytes, src_codes, d.half_code_bytes,
                    (int) threadIdx.x, (int) blockDim.x);
@@ -694,8 +694,8 @@ __global__ void disk_pack_stage_kernel(QsaAttnPools stage, int64_t stage_off, in
     const int half_scale_elems = d.half_scale_bytes / (int) sizeof(uint16_t);
     for (int64_t idx = (int64_t) blockIdx.x; idx < count; idx += (int64_t) gridDim.x) {
         const int64_t sslot = stage_off + idx;
-        uint8_t* dst_codes = d.stage_codes + idx * 2 * (int64_t) d.half_code_bytes;
-        if (d.fmt == kKvF16) { kv_disk_fp16::stage_to_packed(stage, sslot, dst_codes, d); continue; }
+        uint8_t* dst_codes = d.stage_codes + idx * (int64_t) d.page_bytes;
+        if (d.fmt != kKvInt8) { kv_disk_raw::stage_to_packed(stage, sslot, dst_codes, d); continue; }
         uint16_t* dst_scales = d.stage_scales + idx * 2 * half_scale_elems;
         copy_vec16(dst_codes, stage.k_q + sslot * d.half_code_bytes, d.half_code_bytes, (int) threadIdx.x,
                    (int) blockDim.x);
@@ -713,8 +713,8 @@ __global__ void disk_unpack_stage_kernel(QsaAttnPools stage, int64_t stage_off, 
     const int half_scale_elems = d.half_scale_bytes / (int) sizeof(uint16_t);
     for (int64_t idx = (int64_t) blockIdx.x; idx < count; idx += (int64_t) gridDim.x) {
         const int64_t sslot = stage_off < 0 ? (int64_t) d.miss_slots[idx] : stage_off + idx;
-        const uint8_t* src_codes = d.stage_codes + idx * 2 * (int64_t) d.half_code_bytes;
-        if (d.fmt == kKvF16) { kv_disk_fp16::packed_to_stage(stage, sslot, src_codes, d); continue; }
+        const uint8_t* src_codes = d.stage_codes + idx * (int64_t) d.page_bytes;
+        if (d.fmt != kKvInt8) { kv_disk_raw::packed_to_stage(stage, sslot, src_codes, d); continue; }
         const uint16_t* src_scales = d.stage_scales + idx * 2 * half_scale_elems;
         copy_vec16(const_cast<int8_t*>(stage.k_q) + sslot * d.half_code_bytes, src_codes, d.half_code_bytes,
                    (int) threadIdx.x, (int) blockDim.x);

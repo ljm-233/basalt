@@ -507,7 +507,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         return 0;   // the caller sees a zero byte count; a half-built state is worse than none
     }
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
-    // (or a circular RAM ring when disk-backed INT8 KV is enabled).
+    // (or a circular RAM ring when disk-backed KV is enabled).
     st.host = basalt::kernels::KvHostPools{};
     st.kv_disk = nullptr;
     st.kv_disk_layer = -1;
@@ -515,8 +515,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         const int kv_fmt = st.kv_k8v5 ? basalt::kernels::kKvK8V5
                                        : st.kv_q4 ? basalt::kernels::kKvQ4
                                                   : st.kv_int8 ? basalt::kernels::kKvInt8 : basalt::kernels::kKvF16;
-        // Disk-backed streaming: INT8 (codes + scales) or FP16 (raw unquantized K/V) blocks in the host ring.
-        const bool disk_mode = (p.mode == 1 && kv_disk != nullptr && !st.kv_q4 && !st.kv_hybrid && !st.kv_k8v5);
+        // Disk-backed streaming: INT8 (codes + scales), packed NVFP4 or FP16 blocks in the host ring.
+        const bool disk_mode = (p.mode == 1 && kv_disk != nullptr && (!st.kv_q4 || st.kv_fp4) && !st.kv_hybrid && !st.kv_k8v5);
         const int64_t host_blocks = disk_mode ? kv_disk->ring_blocks() : pages;
         const uint64_t hrows = (uint64_t) host_blocks * s.n_head_kv * s.page_size;
         const uint64_t bytes = disk_mode
@@ -549,41 +549,29 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             st.host.v_q = hc.take<int8_t>(hrows * s.head_dim);
             st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
             st.host.v_scale = hc.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
-            if (disk_mode) {
-                st.host.ring_blocks = host_blocks;
-                Cursor hh{h};
-                int8_t* h_kq = hh.take<int8_t>(hrows * s.head_dim);
-                int8_t* h_vq = hh.take<int8_t>(hrows * s.head_dim);
-                uint16_t* h_ks = hh.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
-                uint16_t* h_vs = hh.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
-                std::string kerr;
-                if (!kv_disk->register_layer(kv_disk_layer, h_kq, h_vq, h_ks, h_vs, kerr)) {
-                    basalt::log::error("basalt", "kv_disk: register_layer(%d): %s", kv_disk_layer, kerr.c_str());
-                    qsa_state_release(st);
-                    return 0;
-                }
-                st.kv_disk = kv_disk;
-                st.kv_disk_layer = kv_disk_layer;
-            }
         } else {
             st.host.k_pool = hc.take<uint16_t>(hrows * s.head_dim);
             st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
-            if (disk_mode) {
-                // FP16 disk ring: raw FP16 K/V blocks, no scales (the ring holds `host_blocks` blocks of K then V)
-                st.host.ring_blocks = host_blocks;
-                Cursor hh{h};
-                uint16_t* h_kp = hh.take<uint16_t>(hrows * s.head_dim);
-                uint16_t* h_vp = hh.take<uint16_t>(hrows * s.head_dim);
-                std::string kerr;
-                if (!kv_disk->register_layer(kv_disk_layer, reinterpret_cast<int8_t*>(h_kp),
-                                             reinterpret_cast<int8_t*>(h_vp), nullptr, nullptr, kerr)) {
-                    basalt::log::error("basalt", "kv_disk: register_layer(%d): %s", kv_disk_layer, kerr.c_str());
-                    qsa_state_release(st);
-                    return 0;
-                }
-                st.kv_disk = kv_disk;
-                st.kv_disk_layer = kv_disk_layer;
+        }
+        if (disk_mode) {
+            // Translate the carved device views to the matching offsets in the mapped host allocation.
+            st.host.ring_blocks = host_blocks;
+            auto host_ptr = [&](auto* ptr) {
+                return ptr ? reinterpret_cast<decltype(ptr)>(h + (reinterpret_cast<uint8_t*>(ptr) - d)) : nullptr;
+            };
+            auto* hk = st.kv_fp4 ? reinterpret_cast<int8_t*>(st.host.k_q4) :
+                       st.kv_int8 ? st.host.k_q : reinterpret_cast<int8_t*>(st.host.k_pool);
+            auto* hv = st.kv_fp4 ? reinterpret_cast<int8_t*>(st.host.v_q4) :
+                       st.kv_int8 ? st.host.v_q : reinterpret_cast<int8_t*>(st.host.v_pool);
+            std::string kerr;
+            if (!kv_disk->register_layer(kv_disk_layer, host_ptr(hk), host_ptr(hv), host_ptr(st.host.k_scale),
+                                         host_ptr(st.host.v_scale), kerr)) {
+                basalt::log::error("basalt", "kv_disk: register_layer(%d): %s", kv_disk_layer, kerr.c_str());
+                qsa_state_release(st);
+                return 0;
             }
+            st.kv_disk = kv_disk;
+            st.kv_disk_layer = kv_disk_layer;
         }
     }
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its

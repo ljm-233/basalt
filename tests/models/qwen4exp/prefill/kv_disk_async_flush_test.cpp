@@ -1,5 +1,5 @@
 // kv_disk_async_flush_test - GPU parity test for KvDiskBacking::begin_flush_from_stage / wait_async_flush
-// against synchronous flush_from_stage across INT8 and FP16, back-to-back overlapped chunks, and multi-slice
+// against synchronous flush_from_stage across INT8, NVFP4 and FP16, back-to-back overlapped chunks, and multi-slice
 // ranges exceeding staging_blocks. Exit 77 without a CUDA device.
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
@@ -37,8 +37,7 @@ struct StageAlloc {
     bool init(const k::QsaShapes& s, int64_t n_blocks, int kv_fmt) {
         fmt = kv_fmt;
         const size_t rows = (size_t) n_blocks * (size_t) s.n_head_kv * (size_t) s.page_size;
-        const size_t elem = fmt == k::kKvF16 ? 2 : 1;
-        code_bytes = rows * (size_t) s.head_dim * elem;
+        code_bytes = (size_t) n_blocks * k::kv_disk_plane_bytes(s, fmt);
         scale_elems = fmt == k::kKvInt8 ? rows * (size_t) (s.head_dim / k::KV_Q8_GROUP) : 0;
         if (cudaMalloc(&k_buf, code_bytes) != cudaSuccess || cudaMalloc(&v_buf, code_bytes) != cudaSuccess ||
             cudaMalloc(&ident, (size_t) n_blocks * sizeof(int32_t)) != cudaSuccess)
@@ -60,6 +59,10 @@ struct StageAlloc {
             p.v_q = static_cast<int8_t*>(v_buf);
             p.k_scale = ks_buf;
             p.v_scale = vs_buf;
+        } else if (fmt == k::kKvQ4) {
+            p.k_q4 = static_cast<uint8_t*>(k_buf);
+            p.v_q4 = static_cast<uint8_t*>(v_buf);
+            p.kv_fp4 = true;
         } else {
             p.k_pool = static_cast<uint16_t*>(k_buf);
             p.v_pool = static_cast<uint16_t*>(v_buf);
@@ -114,8 +117,7 @@ int run_format_case(int fmt, cudaStream_t cs, cudaStream_t copy_s, cudaEvent_t e
     CHECK(cudaMemset(dst_async.k_buf, 0, dst_async.code_bytes) == cudaSuccess);
     CHECK(cudaMemset(dst_async.v_buf, 0, dst_async.code_bytes) == cudaSuccess);
 
-    const size_t ring_bytes = (size_t) kRingBlocks * (size_t) s.n_head_kv * (size_t) s.page_size *
-                              (size_t) s.head_dim * (fmt == k::kKvF16 ? 2 : 1);
+    const size_t ring_bytes = (size_t) kRingBlocks * k::kv_disk_plane_bytes(s, fmt);
     const size_t ring_scales = fmt == k::kKvInt8
                                    ? (size_t) kRingBlocks * (size_t) s.n_head_kv * (size_t) s.page_size *
                                          (size_t) (s.head_dim / k::KV_Q8_GROUP)
@@ -171,6 +173,23 @@ int run_format_case(int fmt, cudaStream_t cs, cudaStream_t copy_s, cudaEvent_t e
         CHECK(ks_got == ks_ref && vs_got == vs_ref);
     }
 
+    if (fmt == k::kKvQ4) {
+        constexpr size_t plane = 1152;
+        CHECK(async_disk.counters().bytes_written == kMaxBlocks * 4096);
+        const auto bytes = async_disk.actual_bytes();
+        CHECK(async_disk.host_bytes() == bytes.pinned + bytes.pageable + 2 * kRingBlocks * plane);
+        auto check_ring = [&](size_t b) {
+            const size_t off = b % kRingBlocks * plane;
+            return std::memcmp(rk.data() + off, h_k.data() + b * plane, plane) == 0 &&
+                   std::memcmp(rv.data() + off, h_v.data() + b * plane, plane) == 0;
+        };
+        CHECK(async_disk.copy_tail_block_to_ring(0, src.pools(), 69, cs, err));
+        CHECK(check_ring(69));
+        bool rewound = false;
+        CHECK(async_disk.prepare_decode_pos(53 * 4 + 1, 4, rewound, err));
+        CHECK(rewound && async_disk.flushed_blocks(0) == 53 && check_ring(53));
+    }
+
     // Releasing while an async flush is still in flight must drain cleanly without error or UB.
     CHECK(async_disk.begin_flush_from_stage(0, src.pools(), 0, 16, cs, copy_s, ev_ready, ev_pack, err));
     async_disk.release();
@@ -200,13 +219,14 @@ int main() {
     const int r_i8 = run_format_case(k::kKvInt8, cs, copy_s, ev_ready, ev_pack, tmp.string());
     const int r_f16 = r_i8 == 0 ? run_format_case(k::kKvF16, cs, copy_s, ev_ready, ev_pack, tmp.string()) : r_i8;
 
+    const int r_fp4 = r_f16 == 0 ? run_format_case(k::kKvQ4, cs, copy_s, ev_ready, ev_pack, tmp.string()) : r_f16;
     std::filesystem::remove_all(tmp, ec);
     cudaEventDestroy(ev_pack);
     cudaEventDestroy(ev_ready);
     cudaStreamDestroy(copy_s);
     cudaStreamDestroy(cs);
 
-    if (r_f16 != 0) return 1;
-    std::printf("kv_disk_async_flush_test: ok (int8 + fp16 bitwise identical)\n");
+    if (r_fp4 != 0) return 1;
+    std::printf("kv_disk_async_flush_test: ok (int8 + fp16 + nvfp4 bitwise identical)\n");
     return 0;
 }

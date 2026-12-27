@@ -106,17 +106,20 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
         err = "kv_disk: invalid dimensions for backing store";
         return false;
     }
-    if (fmt != kKvInt8 && fmt != kKvF16) {
-        err = "kv_disk: unsupported KV format for disk backing (int8 or fp16 only)";
+    if (fmt != kKvInt8 && fmt != kKvF16 && fmt != kKvQ4) {
+        err = "kv_disk: unsupported KV format for disk backing (int8, fp16 or nvfp4 only)";
         return false;
     }
 
     const int64_t rows = (int64_t) s.n_head_kv * (int64_t) s.page_size;
-    const int elem_bytes = fmt == kKvF16 ? 2 : 1;
-    const int half_codes = (int) (rows * (int64_t) s.head_dim * elem_bytes);   // K (or V): bytes of one block's half
+    if (fmt == kKvQ4 && (s.head_dim != 256 || s.page_size != 4 || s.n_head_kv <= 0)) {
+        err = "kv_disk: unsupported QSA page geometry";
+        return false;
+    }
+    const int half_codes = (int) kv_disk_plane_bytes(s, fmt);
     const int scale_elems = fmt == kKvInt8 ? (int) (rows * ((int64_t) s.head_dim / KV_Q8_GROUP)) : 0;
     const int half_scales = scale_elems * (int) sizeof(uint16_t);
-    const int64_t page_bytes = (int64_t) half_codes * 2;   // one block: K + V (INT8 4096 B, FP16 8192 B)
+    const int64_t page_bytes = (int64_t) kv_disk_page_bytes(s, fmt);
     if (half_codes % 16 != 0 || half_scales % 16 != 0) {
         err = "kv_disk: block byte runs must be 16-byte aligned";
         return false;
@@ -208,6 +211,8 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
         return false;
     }
 
+    // The GPU packs only the two planes. Keep alignment tails zero, including ring flushes.
+    std::memset(h_flush_buf_, 0, flush_buf_bytes);
     if (!init_prefetch(err)) {
         cleanup_on_fail();
         return false;
@@ -313,12 +318,12 @@ bool KvDiskBacking::register_layer(int layer, int8_t* ring_k, int8_t* ring_v, ui
     L.ring_vs = ring_vs;
     if (L.registered) {
         actual_bytes_.pageable -= (uint64_t) (L.h_k_scale.size() + L.h_v_scale.size()) * sizeof(uint16_t);
-        registered_ring_bytes_ -= (uint64_t) ring_blocks_ * ((uint64_t) page_bytes_ + 2ull * (uint64_t) half_scale_bytes_);
+        registered_ring_bytes_ -= (uint64_t) ring_blocks_ * (2ull * (half_code_bytes_ + half_scale_bytes_));
     }
     L.h_k_scale.assign((size_t) max_blocks_ * (size_t) half_scale_elems_, 0);
     L.h_v_scale.assign((size_t) max_blocks_ * (size_t) half_scale_elems_, 0);
     actual_bytes_.pageable += (uint64_t) (L.h_k_scale.size() + L.h_v_scale.size()) * sizeof(uint16_t);
-    registered_ring_bytes_ += (uint64_t) ring_blocks_ * ((uint64_t) page_bytes_ + 2ull * (uint64_t) half_scale_bytes_);
+    registered_ring_bytes_ += (uint64_t) ring_blocks_ * (2ull * (half_code_bytes_ + half_scale_bytes_));
     publish_flushed(layer, 0);
     L.registered = true;
     return true;
@@ -779,6 +784,7 @@ KvDiskDev KvDiskBacking::dev_for_layer(int layer) const {
     d.max_blocks = max_blocks_;
     d.staging_blocks = staging_blocks_;
     d.flushed_blocks = (d_flushed_blocks_ != nullptr && layer >= 0 && layer < n_layers_) ? (d_flushed_blocks_ + layer) : nullptr;
+    d.page_bytes = (int) page_bytes_;
     d.half_code_bytes = half_code_bytes_;
     d.half_scale_bytes = half_scale_bytes_;
     d.fmt = fmt_;

@@ -1,7 +1,6 @@
-// tests/models/qwen4exp/kernels/kv_stream_disk_parity.cpp - disk-backed INT8/FP16 KV streaming parity & failure tests (GPU).
+// tests/models/qwen4exp/kernels/kv_stream_disk_parity.cpp - disk-backed INT8/FP16/NVFP4 KV streaming parity & failure tests (GPU).
 //
-// Runs every case below for both KV formats --kv-disk supports: INT8 (4096 B block: codes + fp16 scales) and FP16
-// (8192 B block: raw unquantized K/V, no scales).  Compares disk-backed streaming (kv_stream_resolve_disk +
+// INT8, raw FP16 and packed NVFP4. Compares disk-backed streaming (kv_stream_resolve_disk +
 // KvDiskBacking) against a fully resident pool OF THE SAME FORMAT:
 //   1. Sequential decode past ring wrap & VRAM eviction, attending 1..8 queries per batch: bitwise equal attention output,
 //      map inversion invariants, zero overflow, non-zero disk reads & writes, un-flushed tail served from host ring.
@@ -14,18 +13,21 @@
 #include "kv_disk_test_util.hpp"
 #include "kv_stream_selection.hpp"
 
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <chrono>
 #include <thread>
 
+namespace q4 = basalt::models::qwen4exp;
 using kv_stream_test::selection;
 using namespace kvtest;
 
 int test_decode_parity(const std::string& dir, int fmt) {
     k::wait_abort_clear();
-    const k::QsaShapes s = k::qsa_real_shapes();
+    k::QsaShapes s = k::qsa_real_shapes();
+    s.n_head = q4::active_shape().heads;
     const int64_t N = 28000, n_blocks = (N + 3) / 4, n_slots = 4608, ring_blocks = 512;
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), NQ = 8;
     const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
@@ -144,10 +146,12 @@ int test_decode_parity(const std::string& dir, int fmt) {
     const k::KvDiskCounters dc = disk.counters();
     std::printf("  decode parity (%s): %d batches, lookups=%llu misses=%llu, disk_reads=%llu disk_writes=%llu, "
                 "bypasses_cache=%d, failures=%d\n",
-                fmt == k::kKvInt8 ? "int8" : "fp16", batches, (unsigned long long) sc.lookups, (unsigned long long) sc.misses,
+                disk_format(fmt), batches, (unsigned long long) sc.lookups, (unsigned long long) sc.misses,
                 (unsigned long long) dc.disk_reads, (unsigned long long) dc.disk_writes, (int) disk.bypasses_cache(),
                 bad);
     if (sc.overflow || sc.misses == 0 || dc.disk_reads == 0 || dc.disk_writes == 0) ++bad;
+    if (fmt == k::kKvQ4 && (dc.bytes_read != dc.disk_reads * 4096 || dc.bytes_written != dc.disk_writes * 4096))
+        ++bad;
 
     disk.release();
     free_map(m);
@@ -169,7 +173,8 @@ int test_decode_parity(const std::string& dir, int fmt) {
 
 int test_verify_window_and_stage(const std::string& dir, int fmt) {
     k::wait_abort_clear();
-    const k::QsaShapes s = k::qsa_real_shapes();
+    k::QsaShapes s = k::qsa_real_shapes();
+    s.n_head = q4::active_shape().heads;
     const int64_t n_blocks = 8192, n_slots = 4608, ring_blocks = 256;
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), NQ = 8;
     const int64_t NH = s.n_head, D = s.head_dim;
@@ -198,6 +203,12 @@ int test_verify_window_and_stage(const std::string& dir, int fmt) {
                 hks[soff + i] = 0x3C00;   // 1.0 in fp16
                 hvs[soff + i] = 0x3800;   // 0.5 in fp16
             }
+        }
+    } else if (fmt == k::kKvQ4) {
+        for (size_t i = 0; i < code_bytes; ++i) {
+            // Two finite E4M3 scales per 32 values, then 16 packed E2M1 pairs.
+            hk[i] = (uint8_t) (i % 18 < 2 ? 0x28 + i % 7 : (i * 11 + i / per) % 251);
+            hv[i] = (uint8_t) (i % 18 < 2 ? 0x30 + i % 3 : (i * 7 + i / per) % 253);
         }
     } else {
         // FP16: distinct finite half values per block (no scales); the pattern changes every block so a dropped or
@@ -303,7 +314,7 @@ int test_verify_window_and_stage(const std::string& dir, int fmt) {
     const k::KvStreamCounters sc = k::kv_stream_counters(m);
     const k::KvDiskCounters dc = disk.counters();
     std::printf("  verify window (%s, 8q, %zu distinct blocks): misses=%llu disk_reads=%llu overflow=%d\n",
-                fmt == k::kKvInt8 ? "int8" : "fp16", distinct_blocks.size(), (unsigned long long) sc.misses, (unsigned long long) dc.disk_reads,
+                disk_format(fmt), distinct_blocks.size(), (unsigned long long) sc.misses, (unsigned long long) dc.disk_reads,
                 (int) sc.overflow);
     if (sc.overflow || dc.disk_reads != distinct_blocks.size() || disk.has_error() || k::wait_abort_code() != 0) ++bad;
 
@@ -329,7 +340,7 @@ int test_stage_selected(const std::string& dir, int fmt) {
     const int64_t n_blocks = 4099, past_blocks = 4001, n_slots = 1024, ring_blocks = 64, staging = 1024, rows = 24;
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
     const size_t elems = (size_t) s.n_head_kv * (size_t) s.page_size * (size_t) s.head_dim;
-    const size_t code = fmt == k::kKvInt8 ? elems : elems * 2;   // bytes of one block's K (or V) plane
+    const size_t code = fmt == k::kKvQ4 ? elems / 32 * 18 : fmt == k::kKvInt8 ? elems : elems * 2;   // bytes of one block's K (or V) plane
     const size_t scale = fmt == k::kKvInt8 ? elems / k::KV_Q8_GROUP * 2 : 0;
     const int nplanes = fmt == k::kKvInt8 ? 4 : 2;
     std::mt19937 rng(7);
@@ -421,7 +432,7 @@ int test_stage_selected(const std::string& dir, int fmt) {
         }
         const uint64_t reads = disk.counters().disk_reads;
         std::printf("  stage selected (%s, %zu of %lld blocks, resident %s): disk_reads=%llu (want %zu) wrong=%zu touched=%zu\n",
-                    fmt == k::kKvInt8 ? "int8" : "fp16", selected.size(), (long long) past_blocks, with_resident ? "used" : "off", (unsigned long long) reads,
+                    disk_format(fmt), selected.size(), (long long) past_blocks, with_resident ? "used" : "off", (unsigned long long) reads,
                     want_reads, wrong, touched);
         if (wrong != 0 || touched != 0 || reads != want_reads) ++bad;
     };
@@ -432,7 +443,7 @@ int test_stage_selected(const std::string& dir, int fmt) {
     // more blocks than are on disk, then a read past the end of the file
     if (disk.stage_selected(0, stage.attn(ident), slots.attn(nullptr), n_blocks + 1, rows, cap, ids, steps, mask, nullptr, err))
         ++bad;
-    if (!disk.truncate_backing_for_test((uint64_t) (2 * code), err)) ++bad;
+    if (!disk.truncate_backing_for_test(k::kv_disk_page_bytes(s, fmt), err)) ++bad;
     err.clear();
     const bool failed = !disk.stage_selected(0, stage.attn(ident), slots.attn(nullptr), past_blocks, rows, cap, ids, steps,
                                              mask, nullptr, err);
@@ -625,7 +636,7 @@ int test_failed_read_aborts(const std::string& dir, int fmt) {
         std::fprintf(stderr, "fail test flush failed: %s\n", err.c_str());
         return 1;
     }
-    if (!disk.truncate_backing_for_test((uint64_t) (2 * plane_bytes), err)) {
+    if (!disk.truncate_backing_for_test(k::kv_disk_page_bytes(s, fmt), err)) {
         std::fprintf(stderr, "fail test truncate failed: %s\n", err.c_str());
         return 1;
     }
@@ -656,7 +667,7 @@ int test_failed_read_aborts(const std::string& dir, int fmt) {
         }
     }
     std::printf("  failed read detection (%s): has_error=%d abort_word=%s short_read=%d reads=%llu sentinel_untouched=%d (%s)\n",
-                fmt == k::kKvInt8 ? "int8" : "fp16", (int) disk.has_error(), k::wait_abort_code() ? "set" : "clear", (int) short_read,
+                disk_format(fmt), (int) disk.has_error(), k::wait_abort_code() ? "set" : "clear", (int) short_read,
                 (unsigned long long) disk.counters().disk_reads, (int) untouched, last_err.c_str());
 
     int bad = (detected && untouched) ? 0 : 1;
@@ -677,7 +688,7 @@ int test_failed_mixed_ring_and_disk_reuse(const std::string& dir, int fmt) {
     const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t n_blocks = 256, disk_blocks = 128, ring_blocks = 256, n_slots = 1024, staging_blocks = 1024;
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
-    const int64_t half_bytes = (int64_t) s.n_head_kv * s.page_size * s.head_dim * (fmt == k::kKvF16 ? 2 : 1);
+    const int64_t half_bytes = (int64_t) k::kv_disk_plane_bytes(s, fmt);
     const int64_t half_scales = fmt == k::kKvInt8 ? s.n_head_kv * s.page_size * (s.head_dim / 64) : 0;
 
     Pools stage, slots, host_ring;
@@ -784,7 +795,7 @@ int test_failed_mixed_ring_and_disk_reuse(const std::string& dir, int fmt) {
         k::kv_stream_reset(m, nullptr);
         ck(cudaMemset(slots.k_bytes(), 0x5A, sk.size()), "mix sentinel 1");
         if (!disk.flush_from_stage(0, stage.attn(ident), 0, disk_blocks, nullptr, err) ||
-            !disk.truncate_backing_for_test((uint64_t) (half_bytes * 2), err)) {
+            !disk.truncate_backing_for_test(k::kv_disk_page_bytes(s, fmt), err)) {
             std::fprintf(stderr, "  mixed cycle %d flush/truncate failed: %s\n", cycle, err.c_str());
             bad = 1;
             break;
@@ -853,7 +864,7 @@ int test_failed_mixed_ring_and_disk_reuse(const std::string& dir, int fmt) {
             break;
         }
     }
-    std::printf("  mixed ring+disk failure/abort/reuse (%s, 5 cycles): %s\n", fmt == k::kKvInt8 ? "int8" : "fp16",
+    std::printf("  mixed ring+disk failure/abort/reuse (%s, 5 cycles): %s\n", disk_format(fmt),
                 bad == 0 ? "PASS" : "FAIL");
 
     k::wait_abort_clear();
@@ -875,9 +886,12 @@ int main() {
 
     int bad = 0;
     std::printf("kv_stream_disk_parity:\n");
-    for (const int fmt : {k::kKvInt8, k::kKvF16}) {
+    for (const int fmt : {k::kKvInt8, k::kKvF16, k::kKvQ4}) {
+        const int saved = q4::shape_index();
+        if (fmt == k::kKvQ4) q4::active_shape_index_ref() = q4::kA3bShape;
         bad += test_decode_parity(dir, fmt);
         bad += test_verify_window_and_stage(dir, fmt);
+        q4::active_shape_index_ref() = saved;
         bad += test_stage_selected(dir, fmt);
         if (fmt == k::kKvInt8) bad += test_scratch_file_safety(dir);   // format-independent file/cleanup checks
         bad += test_failed_read_aborts(dir, fmt);

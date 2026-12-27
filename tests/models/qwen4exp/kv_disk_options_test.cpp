@@ -1,5 +1,6 @@
 // tests/models/qwen4exp/kv_disk_options_test.cpp - CLI validation coverage for --kv-disk (CPU only).
 #include "basalt/models/qwen4exp/options.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "models/qwen4exp/cli/options.hpp"
 
@@ -70,11 +71,30 @@ int main() {
         if (!expect_null(o, false, "valid fp16 single GPU")) ++fail;
     }
 
+    {
+        Options o = base_valid();
+        o.kv = "nvfp4";
+        if (!expect_null(o, false, "valid nvfp4 single GPU")) ++fail;
+        namespace k = basalt::kernels;
+        const auto s = k::qsa_real_shapes();
+        k::KvHostPools ring{};
+        ring.ring_blocks = 512;
+        if (k::kv_disk_plane_bytes(s, k::kKvQ4) != 1152 || k::kv_disk_page_bytes(s, k::kKvQ4) != 4096 ||
+            k::kv_disk_page_bytes(s, k::kKvF16) != 8192 || k::kv_disk_page_bytes(s, k::kKvInt8) != 4096 ||
+            ring.row(2047, 1, 2, 4) != 4095 || ring.row(2048, 0, 2, 4) != 0 || ring.row(4099, 1, 2, 4) != 7) {
+            std::fprintf(stderr, "wrong disk geometry or host ring wrap\n");
+            ++fail;
+        }
+        const auto a = k::kv_disk_bytes(s, 10, 128000, 4112, k::kKvQ4);
+        const auto b = k::kv_disk_bytes(s, 10, 256000, 4112, k::kKvQ4);
+        if (a.pinned != b.pinned || a.pageable != b.pageable) ++fail;   // inline scales, no host scale table
+    }
+
     // Other KV formats rejected when --kv-disk is set.
-    for (const char* kv : {"nvfp4", "k8v4", "k8v5"}) {
+    for (const char* kv : {"k8v4", "k8v5"}) {
         Options o = base_valid();
         o.kv = kv;
-        if (!expect_err(o, false, "--kv int8 or fp16", kv)) ++fail;
+        if (!expect_err(o, false, "--kv int8, fp16 or nvfp4", kv)) ++fail;
     }
 
     // Missing or too-small --kv-resident rejected (no implicit default).

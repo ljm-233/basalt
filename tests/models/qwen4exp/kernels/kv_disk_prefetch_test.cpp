@@ -398,7 +398,7 @@ int test_e2e_prefetch_resolve_parity(cudaStream_t st, const std::string& dir, in
     const bool cnt_eq = (cr.disk_reads > 0) && (cr.disk_reads == cp.disk_reads) && (cp.prefetch_batches >= 3) &&
                         (cp.prefetch_hits > 0) && (k::wait_abort_code() == 0);
     std::printf("  e2e async prefetch + resolve (%s): kv_eq=%d map_eq=%d checked=%d reads=%llu/%llu pf_batches=%llu pf_hits=%llu %s\n",
-                fmt == k::kKvInt8 ? "int8" : "fp16", (int) kv_eq, (int) map_eq, resident_checked,
+                kvtest::disk_format(fmt), (int) kv_eq, (int) map_eq, resident_checked,
                 (unsigned long long) cp.disk_reads, (unsigned long long) cr.disk_reads,
                 (unsigned long long) cp.prefetch_batches, (unsigned long long) cp.prefetch_hits,
                 (kv_eq && map_eq && cnt_eq && !d_pf.has_error()) ? "ok" : "FAIL");
@@ -522,6 +522,7 @@ int main(int argc, char** argv) {
     bad += test_quantize_and_selector_parity(st, dir.string());
     bad += test_e2e_prefetch_resolve_parity(st, dir.string(), k::kKvInt8);
     bad += test_e2e_prefetch_resolve_parity(st, dir.string(), k::kKvF16);
+    bad += test_e2e_prefetch_resolve_parity(st, dir.string(), k::kKvQ4);
     if (do_bench) run_bench(st, dir.string(), iters);
     ck(cudaStreamDestroy(st), "destroy");
     std::filesystem::remove_all(dir, ec);

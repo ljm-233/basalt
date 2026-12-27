@@ -1,8 +1,9 @@
 // tests/models/qwen4exp/kernels/qsa_dec_fused_parity.cpp - qsa_dec_kv_post / qsa_dec_q_post against the separate kernels the verify
 // window ran, including rotated NVFP4 or INT8 appends with a host copy. Checks bitwise parity for windows of
 // 1..8 rows at every block phase, with and without a rotary offset, then measures the separate and fused stages.
-//   qsa_dec_fused_parity [iters] [split] [nvfp4]
+//   qsa_dec_fused_parity [iters] [split] [nvfp4] [ring]
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
@@ -67,7 +68,13 @@ int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
     const bool split = argc > 2 && std::atoi(argv[2]) != 0;   // kv_post as its two parts
     const bool q4 = argc > 3 && std::atoi(argv[3]) != 0;
-    const k::QsaShapes s = k::qsa_real_shapes();
+    const int ring = q4 && argc > 4 && std::atoi(argv[4]) ? 17 : 0;
+    k::QsaShapes s = k::qsa_real_shapes();
+    if (ring) {
+        namespace model = basalt::models::qwen4exp;
+        model::active_shape_index_ref() = model::kA3bShape;
+        s.n_head = model::kA3b.heads;
+    }
     const int NKV = (int) s.n_head_kv, HD = (int) s.head_dim, NH = (int) s.n_head, IQ = (int) s.idx_n_head,
               ID = (int) s.idx_dim, P = (int) s.page_size;
     const int max_cells = 4096, pages = max_cells / P, MT = 8;
@@ -124,6 +131,7 @@ int main(int argc, char** argv) {
         k::KvHostPools hp;
         if (q4) { hp.k_q4 = x.hk4; hp.v_q4 = x.hv4; }
         else { hp.k_q = x.hkq; hp.v_q = x.hvq; hp.k_scale = x.hks; hp.v_scale = x.hvs; }
+        if (which == 1) hp.ring_blocks = ring;
         if (which == 0) {
             k::native_qsa_rms_norm_weighted(kc, knorm, kc, HD, n * NKV, 1e-6f, cs);
             k::native_rope_apply(kc, kc, n * NKV, HD, 64, sc, pos_k, cs);
@@ -262,8 +270,27 @@ int main(int argc, char** argv) {
             const size_t bytes = rows * k::kv_q4_bytes_per_head(HD);
             compare_pool("packed K", st[0].k4, st[1].k4, bytes);
             compare_pool("packed V", st[0].v4, st[1].v4, bytes);
-            compare_pool("host packed K", st[0].hk4, st[1].hk4, bytes);
-            compare_pool("host packed V", st[0].hv4, st[1].hv4, bytes);
+            if (ring) {
+                // The unfused reference is linear. Replay only valid rows into an independent circular image,
+                // including the unmodified tail of a partially overwritten page and the guard after the ring.
+                auto compare_ring = [&](const char* name, const uint8_t* linear, const uint8_t* actual) {
+                    const size_t width = k::kv_q4_bytes_per_head(HD);
+                    const auto src = down(linear, bytes), got = down(actual, bytes);
+                    std::vector<uint8_t> want(bytes);
+                    for (int64_t pos0 = 0; pos0 < p; ++pos0)
+                        for (int h = 0; h < NKV; ++h) {
+                            const size_t row = ((pos0 / P) * NKV + h) * P + pos0 % P;
+                            const size_t dst = row % (ring * NKV * P);
+                            std::memcpy(want.data() + dst * width, src.data() + row * width, width);
+                        }
+                    cmp(name, ndiff(want.data(), got.data(), bytes));
+                };
+                compare_ring("ring K", st[0].hk4, st[1].hk4);
+                compare_ring("ring V", st[0].hv4, st[1].hv4);
+            } else {
+                compare_pool("host packed K", st[0].hk4, st[1].hk4, bytes);
+                compare_pool("host packed V", st[0].hv4, st[1].hv4, bytes);
+            }
         } else {
             compare_pool("k codes", st[0].kq, st[1].kq, rows * HD);
             compare_pool("v codes", st[0].vq, st[1].vq, rows * HD);
