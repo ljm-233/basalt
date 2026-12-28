@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/log.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
@@ -87,6 +88,7 @@ struct Prefill::Run::Chunk {
     bool ple_layer(int64_t l);
     bool ple_rows();
     bool start_stream();
+    bool finish_staging();
     bool publish_route(int64_t layer);
     bool layer(int64_t l);
     const core::WeightRef* sliced_out = nullptr;
@@ -188,7 +190,8 @@ struct Prefill::Run::Chunk {
     size_t consumed = 0;
     struct StagerDone {
         Stager* st;
-        ~StagerDone() { if (st) st->finish(); }
+        void finish() { if (st) { st->finish(); st = nullptr; } }
+        ~StagerDone() { finish(); }
     } chunk_stager_done{nullptr};
     // the stream is issued by its own host thread, so the thread launching the layers' kernels never waits
     // behind a host copy of an unpinned blob (that wait would leave the GPU idle).  The same copies in the same order into the same slots, and a slot is refilled only once
@@ -203,8 +206,18 @@ struct Prefill::Run::Chunk {
         cudaStream_t stream = nullptr;
         std::vector<cudaEvent_t> ready;
         std::atomic<int64_t> recorded{-1};
+        // Submission can own the host row even if readiness recording fails.
+        bool possibly_dma = false;
+        void drain() {
+            if (!possibly_dma) return;
+            if (const cudaError_t st = cudaStreamSynchronize(stream); st != cudaSuccess) {
+                basalt::log::error("basalt prefill", "routing snapshot stream drain failed: %s", cudaGetErrorString(st));
+                core::end_engine(1);
+            }
+            possibly_dma = false;
+        }
         ~RouteSnapshot() {
-            if (recorded.load() >= 0) cudaStreamSynchronize(stream);
+            drain();
             for (cudaEvent_t event : ready) if (event) cudaEventDestroy(event);
             if (counts) cudaFreeHost(counts);
         }

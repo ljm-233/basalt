@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/diag.hpp"
@@ -18,6 +19,12 @@ using namespace detail;
 
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
+    if (impl_->stager) {
+        if (const cudaError_t e = impl_->stager->first_error(); e != cudaSuccess) {
+            err = std::string("prefill: expert host staging: ") + cudaGetErrorString(e);
+            return false;
+        }
+    }
     Run run(*this, tokens, n, pos0, err);
     bool ok = false;
     // Early return or exception skips Run::finish(); Chunk has already unwound and joined the
@@ -34,9 +41,31 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     run.m.tp_ple->abort();
                 } catch (...) {}
             }
-            auto drain = [&](cudaStream_t stream) noexcept {
-                const cudaError_t st = cudaStreamSynchronize(stream);
+            Stager* const stager = run.m.stager.get();
+            const bool guarded = stager && stager->guarded_drain();
+            if (stager) stager->require_copy_stream(run.m.copy);
+            const cudaError_t staging_error = stager ? stager->first_error() : cudaSuccess;
+            if (staging_error != cudaSuccess) {
+                const char* reason = cudaGetErrorString(staging_error);
+                if (run.err.empty()) {
+                    try { run.err = std::string("prefill: expert host staging: ") + reason; }
+                    catch (...) { basalt::log::error("basalt prefill", "expert host staging: %s", reason); }
+                } else if (run.err.find(reason) == std::string::npos) {
+                    // Retain an earlier cancellation/error, but do not lose a worker's actual CUDA error.
+                    basalt::log::error("basalt prefill", "expert host staging: %s", reason);
+                }
+            }
+            auto drain = [&](cudaStream_t stream, bool copy = false) noexcept {
+                const cudaError_t st = copy && stager ? stager->sync_copy(stream) : cudaStreamSynchronize(stream);
                 if (st != cudaSuccess) {
+                    // Keep the entry guard even if the copy stream was successfully drained earlier.
+                    // Borrowed slots and DMA sources must not be returned after any unproven guarded drain.
+                    if (guarded) {
+                        const cudaError_t first = stager->first_error();
+                        basalt::log::error("basalt prefill", "expert host staging: %s; stream drain failed: %s",
+                                           first != cudaSuccess ? cudaGetErrorString(first) : "unconfirmed DMA", cudaGetErrorString(st));
+                        core::end_engine(1);
+                    }
                     try {
                         if (run.err.empty()) run.err = std::string("prefill: ") + cudaGetErrorString(st);
                     } catch (...) {}
@@ -50,7 +79,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 } catch (...) {}
             }
             drain(run.m.cs);
-            if (run.m.copy != nullptr) drain(run.m.copy);
+            if (run.m.copy != nullptr) drain(run.m.copy, true);
             if (run.m.history_copy != nullptr) drain(run.m.history_copy);
             run.m.history_busy = false;
             if (run.m.cpu_s != nullptr) drain(run.m.cpu_s);
@@ -63,6 +92,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
     } fail_drain{run, ok};
     ok = run.execute();
+    if (ok && run.m.stager) {
+        if (const cudaError_t e = run.m.stager->first_error(); e != cudaSuccess) {
+            err = std::string("prefill: expert host staging: ") + cudaGetErrorString(e);
+            ok = false;
+        }
+    }
     return ok;
 }
 
@@ -130,7 +165,8 @@ bool Prefill::Run::finish() {
         return false;
     }
     // an expert copy that failed on the copy stream surfaces here, not in the next request
-    if (const cudaError_t cst = cudaStreamSynchronize(m.copy); cst != cudaSuccess) {
+    if (const cudaError_t cst = m.stager ? m.stager->sync_copy(m.copy) : cudaStreamSynchronize(m.copy);
+        cst != cudaSuccess) {
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
     }

@@ -1,10 +1,12 @@
 #include "basalt/core/device.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "state.hpp"
 #include "layout.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
@@ -36,11 +38,25 @@ void Prefill::release() {
     if (impl_->warm.fut.valid()) impl_->warm.fut.wait();
     impl_->warm.pending = false;
     const core::OnDevice od(impl_->device);
-    if (impl_->cs) cudaStreamSynchronize(impl_->cs);
-    if (impl_->copy) cudaStreamSynchronize(impl_->copy);
-    if (impl_->history_copy) cudaStreamSynchronize(impl_->history_copy);
+    Stager* const stager = impl_->stager.get();
+    const bool guarded = stager && stager->guarded_drain();
+    if (stager) stager->require_copy_stream(impl_->copy);
+    auto drain = [&](cudaStream_t stream, bool copy = false) {
+        const cudaError_t st = copy && stager ? stager->sync_copy(stream) : cudaStreamSynchronize(stream);
+        if (guarded && st != cudaSuccess) {
+            const cudaError_t first = stager->first_error();
+            basalt::log::error("basalt prefill", "expert host staging: %s; release drain failed: %s",
+                               first != cudaSuccess ? cudaGetErrorString(first) : "unconfirmed DMA", cudaGetErrorString(st));
+            core::end_engine(1);
+        }
+    };
+    // A guarded default compute stream (nullptr) is a real stream, not an absent one.
+    if (guarded || impl_->cs) drain(impl_->cs);
+    if (impl_->copy) drain(impl_->copy, true);
+    if (impl_->history_copy) drain(impl_->history_copy);
     impl_->history_busy = false;
-    if (impl_->cpu_s) cudaStreamSynchronize(impl_->cpu_s);
+    if (impl_->cpu_s) drain(impl_->cpu_s);
+    if (guarded && impl_->dq_s) drain(impl_->dq_s);
     impl_->peer_stage.release();
     impl_->stager.reset();
     for (int i = 0; i < RING_MAX; ++i) {
@@ -92,6 +108,7 @@ void Prefill::set_tp_ple_share(TpPleShare* share) {
 bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, core::SessionState& ss,
                    core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res, int64_t chunk,
                    void* stream, std::string& err, void* borrow, uint64_t borrow_bytes) {
+    if (impl_->stager) impl_->stager->require_no_dma("initializing with an unconfirmed host staging copy");
     detail::sync_dims(g);
     Impl& m = *impl_;
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
@@ -134,7 +151,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         m.stager = std::make_unique<Stager>();
         const int hw = (int) std::thread::hardware_concurrency();
         const int threads = std::max(2, std::min(4, hw / 4));
-        if (!m.stager->init((size_t) MAXBLOB(), threads)) ok = false;
+        const bool blocking_sync = core::exp_flag("stager_blocking_sync", 0) == 1.0;
+        if (!m.stager->init((size_t) MAXBLOB(), threads, blocking_sync)) ok = false;
+        else if (blocking_sync) basalt::log::info("basalt prefill", "stager DMA completion events block the CPU");
     }
     m.steps_host.resize(T * basalt::kernels::kStepCount);
     m.ids_host.resize(T * K); m.slot_host.resize(T * K); m.src_host.resize(T * K); m.cnt.resize(m.g->n_expert); m.off.resize(m.g->n_expert + 1);

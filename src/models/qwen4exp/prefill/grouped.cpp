@@ -84,6 +84,56 @@ size_t carve_stage_pool(uint8_t* base, size_t off, const core::QsaState& q0, con
     return (off + 255u) & ~size_t(255u);
 }
 
+// Group-local host/device buffers unwind before Run's outer FailDrain. Only protect these
+// buffers' DMA here; the Stager owner retains responsibility for its own matching copy stream.
+struct GroupedDrain {
+    Stager* stager;
+    int device;
+    cudaStream_t cs;
+    cudaStream_t history_copy;
+    basalt::kernels::KvDiskBacking* kv_disk;
+    bool finishing_guard = false;
+    bool confirmed = false;
+    bool unconfirmed_tap_copy = false;
+
+    bool guarded() const { return finishing_guard || (stager && stager->guarded_drain()); }
+    [[noreturn]] void stop(const char* why, cudaError_t current = cudaSuccess) const {
+        const cudaError_t first = stager ? stager->first_error() : cudaSuccess;
+        basalt::log::error("basalt prefill", "grouped cleanup: %s; staging: %s; current: %s",
+                           why, first == cudaSuccess ? "unconfirmed DMA" : cudaGetErrorString(first),
+                           cudaGetErrorString(current));
+        core::end_engine(1);
+    }
+    void check(cudaError_t result, const char* why) const {
+        if (result != cudaSuccess) stop(why, result);
+    }
+    // Called only once the grouped issuers have joined. No new grouped DMA may follow.
+    void confirm() {
+        if (!guarded() || confirmed) return;
+        if (unconfirmed_tap_copy) stop("cannot confirm failed grouped tap copy");
+        const core::OnDevice od(device);
+        if (kv_disk != nullptr) {
+            try {
+                std::string ferr;
+                if (!kv_disk->wait_async_flush(ferr)) {
+                    basalt::log::error("basalt prefill", "grouped disk flush: %s", ferr.c_str());
+                    stop("grouped disk flush failed");
+                }
+            } catch (...) { stop("grouped disk flush threw"); }
+        }
+        check(cudaStreamSynchronize(cs), "grouped compute drain failed"); // nullptr is the default stream
+        if (history_copy != nullptr)
+            check(cudaStreamSynchronize(history_copy), "grouped history drain failed");
+        confirmed = true;
+    }
+};
+
+// Non-ping-pong and early returns still prove local lifetime before either HostBuf is destroyed.
+struct GroupedDrainOnExit {
+    GroupedDrain& drain;
+    ~GroupedDrainOnExit() { drain.confirm(); }
+};
+
 // Temporary device slab carved into `(S - 1)` extra per-layer KV staging pools for the duration of one prompt read.
 // Always drains in-flight streams and async disk flushes before freeing so cancellation or errors never UAF.
 struct TempStageSlab {
@@ -96,6 +146,7 @@ struct TempStageSlab {
     size_t stage_budget = 0;
     int allocation_failures = 0;
     std::vector<basalt::kernels::KvHostPools> pools;
+    GroupedDrain* grouped_drain = nullptr;
 
     bool allocate(int dev, cudaStream_t compute_s, cudaStream_t hist_s, basalt::kernels::KvDiskBacking* disk,
                   const core::QsaState& q0, const basalt::kernels::QsaShapes& s, int64_t n_pages, int64_t max_extra, size_t reserve, std::string& err) {
@@ -147,14 +198,19 @@ struct TempStageSlab {
     ~TempStageSlab() {
         if (ptr == nullptr) return;
         const core::OnDevice od(device);
-        if (kv_disk != nullptr) {
-            try {
-                std::string ignored;
-                (void) kv_disk->wait_async_flush(ignored);
-            } catch (...) {}
+        if (grouped_drain && grouped_drain->guarded()) {
+            // The shared proof may already have run before the HostBuf/event destructors.
+            grouped_drain->confirm();
+        } else {
+            if (kv_disk != nullptr) {
+                try {
+                    std::string ignored;
+                    (void) kv_disk->wait_async_flush(ignored);
+                } catch (...) {}
+            }
+            if (cs != nullptr) (void) cudaStreamSynchronize(cs);
+            if (history_copy != nullptr) (void) cudaStreamSynchronize(history_copy);
         }
-        if (cs != nullptr) (void) cudaStreamSynchronize(cs);
-        if (history_copy != nullptr) (void) cudaStreamSynchronize(history_copy);
         (void) cudaFree(ptr);
         ptr = nullptr;
         bytes = 0;
@@ -291,6 +347,8 @@ struct RbPingPong {
     size_t pending = 0;
     bool stop = false;
     bool failed = false;
+    bool tap_copy_failed = false; // written by the worker, read only after join
+    GroupedDrain* grouped_drain = nullptr;
     std::string err_msg;
     std::thread worker;
 
@@ -397,6 +455,7 @@ struct RbPingPong {
                     if (cudaMemcpy2D(tc.dst, tc.dst_pitch, tc.src, tc.src_pitch, tc.width, tc.rows,
                                      cudaMemcpyDefault) != cudaSuccess) {
                         ok = false;
+                        tap_copy_failed = true;
                         local_err = std::string("prefill: async saving drafter taps: ") +
                                     cudaGetErrorString(cudaGetLastError());
                     }
@@ -438,9 +497,27 @@ struct RbPingPong {
         cv.notify_all();
         if (worker.joinable()) worker.join();
         const core::OnDevice od(device);
-        if (had_pending && compute_stream != nullptr) (void) cudaStreamSynchronize(compute_stream);
+        const bool guarded = grouped_drain && grouped_drain->guarded();
+        if (had_pending && (compute_stream != nullptr || guarded)) {
+            const auto st = cudaStreamSynchronize(compute_stream);
+            if (guarded) grouped_drain->check(st, "grouped Rb compute drain failed");
+        }
         if (stream != nullptr) {
-            (void) cudaStreamSynchronize(stream);
+            // pending counts CPU jobs, not completed DMA: even a failed retired job needs this proof.
+            const auto st = cudaStreamSynchronize(stream);
+            if (guarded) grouped_drain->check(st, "grouped Rb copy drain failed");
+        } else if (guarded && (had_pending || failed)) {
+            grouped_drain->stop("missing grouped Rb copy stream");
+        }
+        if (guarded) {
+            if (failed) basalt::log::error("basalt prefill", "grouped Rb worker: %s", err_msg.c_str());
+            // A failed synchronous TapCopy used the worker's default stream, not necessarily m.cs.
+            if (tap_copy_failed) grouped_drain->unconfirmed_tap_copy = true;
+            if (prefaulter != nullptr) prefaulter->abort();
+            // Prove *all* local drains before even the first stream/event is destroyed.
+            grouped_drain->confirm();
+        }
+        if (stream != nullptr) {
             cudaStreamDestroy(stream);
             stream = nullptr;
         }
@@ -494,7 +571,9 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     // Optionally spend spare post-reserve VRAM (never touching expert-cache slots) on temporary per-layer staging pools
     // sized only to this prompt's blocks. Fewer groups mean proportionally less host Rb traffic; when all QSA layers fit
     // (qsa_per_group == total_qsa), the prompt runs in 1 group with zero host Rb traffic and zero disk re-reads.
+    GroupedDrain grouped_drain{m.stager.get(), m.device, m.cs, m.history_copy, ss.kv_disk};
     TempStageSlab temp_slab;
+    temp_slab.grouped_drain = &grouped_drain;
     if (disk_kv && total_qsa > 1) {
         const int64_t prompt_pages = std::min<int64_t>(q0.n_pages, (pos0 + n + s.page_size - 1) / s.page_size);
         if (!temp_slab.allocate(m.device, m.cs, m.history_copy, ss.kv_disk, q0, s, prompt_pages, total_qsa - 1,
@@ -550,6 +629,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     GroupedPlan plan = plan_layer_grouped(pin);
     HostBuf host_rb;
     HostBuf host_taps;
+    GroupedDrainOnExit drain_on_exit{grouped_drain};
     const uint64_t initial_budget = budget;
     int host_failures = 0;
     const char* refused = "none";
@@ -629,7 +709,8 @@ bool Prefill::Run::execute_grouped(bool& handled) {
         }
     }
 
-    // Destruction order: ping_pong joins before prefaulter and before host_rb/host_taps/temp_slab are freed.
+    // Destruction order: ping_pong and prefaulter join before the local DMA proof and buffer release.
+    // On guarded failure the proof runs inside ping_pong before it destroys its events.
     uint16_t* const rb_base = reinterpret_cast<uint16_t*>(m.R);
     uint16_t* const rb_upper = rb_base + (size_t) m.T * (size_t) D;
     float* const orig_df_taps = owner.df_taps_;
@@ -649,6 +730,8 @@ bool Prefill::Run::execute_grouped(bool& handled) {
 
     RbPingPong ping_pong;
     const bool pp_ready = groups.size() > 1 && ping_pong.init(m.device, m.cs, rb_base, rb_upper, &prefaulter, err);
+    // Don't cache a teardown proof on the no-work partial-init fallback.
+    ping_pong.grouped_drain = &grouped_drain;
     if (disk_kv) report(nullptr, groups.size() == 1 ? "n/a" : pp_ready ? "ready" : err.c_str());
     if (!pp_ready) err.clear();
 
@@ -882,6 +965,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                                                                     (size_t) tap_slot_bytes;
                                 if (cudaMemcpy2D(dst, row_bytes, orig_df_taps + t * N, src_pitch, row_bytes,
                                                  (size_t) nt, cudaMemcpyDefault) != cudaSuccess) {
+                                    grouped_drain.unconfirmed_tap_copy = true;
                                     err = std::string("prefill: saving drafter taps: ") +
                                           cudaGetErrorString(cudaGetLastError());
                                     return false;
@@ -902,6 +986,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                                                                     (size_t) tap_slot_bytes;
                                 if (cudaMemcpy2D(dst, row_bytes, orig_df_taps + t * N, src_pitch, row_bytes,
                                                  (size_t) nt, cudaMemcpyDefault) != cudaSuccess) {
+                                    grouped_drain.unconfirmed_tap_copy = true;
                                     err = std::string("prefill: saving drafter taps: ") +
                                           cudaGetErrorString(cudaGetLastError());
                                     return false;
@@ -927,6 +1012,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                                                          (size_t) tap_slot_bytes;
                                 if (cudaMemcpy2D(orig_df_taps + t * N, dst_pitch, src, row_bytes, row_bytes,
                                                  (size_t) nt, cudaMemcpyDefault) != cudaSuccess) {
+                                    grouped_drain.unconfirmed_tap_copy = true;
                                     err = std::string("prefill: restoring drafter taps: ") +
                                           cudaGetErrorString(cudaGetLastError());
                                     return false;
@@ -968,7 +1054,11 @@ bool Prefill::Run::execute_grouped(bool& handled) {
         }
     }
 
-    return finish();
+    // finish can clear the Stager copy marker before a subsequent disk/history failure.
+    grouped_drain.finishing_guard = grouped_drain.guarded();
+    const bool ok = finish();
+    if (ok) grouped_drain.finishing_guard = false;
+    return ok;
 }
 
 }  // namespace basalt::prefill

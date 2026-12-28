@@ -54,6 +54,9 @@ struct Stager {
     std::atomic<uint64_t> head{0};
     std::atomic<int> issued{0}, active{0};
     std::atomic<bool> abort{false};
+    std::atomic<cudaError_t> failure{cudaSuccess};
+    // Only the issuer arms this; only the owner after the issuer has joined can drain it.
+    std::atomic<cudaStream_t> pending_copy{nullptr};
     uint32_t gen = 0;
     bool quit = false;
     std::mutex mu;
@@ -61,8 +64,9 @@ struct Stager {
     std::vector<std::thread> threads;
     int device = -1;
 
-    bool init(size_t blob_bytes, int nthreads) {
+    bool init(size_t blob_bytes, int nthreads, bool blocking_sync = false) {
         cudaGetDevice(&device);
+        const unsigned event_flags = cudaEventDisableTiming | (blocking_sync ? cudaEventBlockingSync : 0u);
         buf.assign((size_t) kRing, nullptr);
         pinned.assign((size_t) kRing, 0);
         dma_done.assign((size_t) kRing, nullptr);
@@ -74,12 +78,13 @@ struct Stager {
                 pageable[(size_t) i].resize(blob_bytes);
                 buf[i] = pageable[(size_t) i].data();
             }
-            if (cudaEventCreateWithFlags(&dma_done[i], cudaEventDisableTiming) != cudaSuccess) return false;
+            if (cudaEventCreateWithFlags(&dma_done[i], event_flags) != cudaSuccess) return false;
         }
         for (int t = 0; t < nthreads; ++t) threads.emplace_back([this] { work(); });
         return true;
     }
     ~Stager() {
+        require_no_dma("destroying host staging with an unconfirmed copy");
         finish();
         { std::lock_guard<std::mutex> lk(mu); quit = true; }
         cv.notify_all();
@@ -90,6 +95,60 @@ struct Stager {
         for (size_t i = 0; i < buf.size(); ++i)
             if (buf[i] && i < pinned.size() && pinned[i]) cudaFreeHost(buf[i]);
     }
+    cudaError_t first_error() const { return failure.load(std::memory_order_acquire); }
+
+    cudaStream_t armed_copy() const { return pending_copy.load(std::memory_order_acquire); }
+    bool guarded_drain() const { return armed_copy() != nullptr || first_error() != cudaSuccess; }
+    [[noreturn]] static void stop_dma(const char* why) {
+        basalt::log::error("basalt prefill", "expert host staging: %s", why);
+        core::end_engine(1);
+    }
+    void require_no_dma(const char* why) const {
+        if (armed_copy()) stop_dma(why);
+    }
+    void require_copy_stream(cudaStream_t copy) const {
+        if (const cudaStream_t armed = armed_copy(); armed && armed != copy)
+            stop_dma("copy stream changed while host DMA ownership was unconfirmed");
+    }
+    // Set before attempting an upload, even if that API later reports an error.
+    void arm_copy(cudaStream_t copy) {
+        if (!copy) stop_dma("missing host staging copy stream");
+        const cudaStream_t armed = armed_copy();
+        if (armed && armed != copy) stop_dma("host staging cannot submit on a second copy stream");
+        if (!armed) pending_copy.store(copy, std::memory_order_release);
+    }
+    void note_copy_error(cudaStream_t copy, cudaError_t error) {
+        if (error != cudaSuccess && armed_copy()) {
+            require_copy_stream(copy);
+            latch_error(error);
+        }
+    }
+    // Never infer completion from an event/query, a worker finishing, or a failed sync.
+    cudaError_t sync_copy(cudaStream_t copy) {
+        require_copy_stream(copy);
+        const cudaError_t st = cudaStreamSynchronize(copy);
+        if (st == cudaSuccess) pending_copy.store(nullptr, std::memory_order_release);
+        else note_copy_error(copy, st);
+        return st;
+    }
+
+    // A failed event does not prove that the old DMA released its host bytes. Never reuse this Stager.
+    cudaError_t latch_error(cudaError_t error) {
+        cudaError_t expected = cudaSuccess;
+        failure.compare_exchange_strong(expected, error, std::memory_order_acq_rel);
+        abort.store(true, std::memory_order_release);
+        return first_error();
+    }
+
+    cudaError_t status(const std::atomic<bool>* stop) const {
+        if (const cudaError_t e = first_error(); e != cudaSuccess) return e;
+        if (abort.load(std::memory_order_acquire) || (stop && stop->load(std::memory_order_acquire))) {
+            const cudaError_t e = first_error();  // an observed failure-triggered abort carries its original error
+            return e != cudaSuccess ? e : cudaErrorNotReady;
+        }
+        return cudaSuccess;
+    }
+
     void work() {
         cudaSetDevice(device);
         uint32_t seen = 0;
@@ -115,7 +174,11 @@ struct Stager {
                 // and done - for a generation's first kRing jobs that is the previous generation's last DMA from
                 // the buffer, which nothing else waits for when a chunk ends without a sync (no MTP) or the DMA
                 // was a ring entry the routing skipped (an event never recorded returns at once)
-                cudaEventSynchronize(dma_done[b]);
+                if (const cudaError_t e = cudaEventSynchronize(dma_done[b]); e != cudaSuccess) latch_error(e);
+                if (abort.load(std::memory_order_acquire)) {
+                    active.fetch_sub(1, std::memory_order_acq_rel);
+                    break;
+                }
                 const Job& jb = jobs[(size_t) j];
                 if (jb.fd >= 0) {
                     if (!read_file(jb, buf[b])) std::memcpy(buf[b], jb.src, jb.bytes);   // the mapping as the fallback
@@ -124,8 +187,10 @@ struct Stager {
                     if (a < jobs.size() && jobs[a].fd < 0) basalt::platform::advise_willneed(jobs[a].src, jobs[a].bytes);
                     std::memcpy(buf[b], jb.src, jb.bytes);
                 }
-                ready[(size_t) j].store(1, std::memory_order_release);
-                core::progress_beat();   // an expert's blob is on its way: the drive is behind us, not stopped
+                if (!abort.load(std::memory_order_acquire)) {
+                    ready[(size_t) j].store(1, std::memory_order_release);
+                    core::progress_beat();   // an expert's blob is on its way: the drive is behind us, not stopped
+                }
                 active.fetch_sub(1, std::memory_order_acq_rel);
             }
         }
@@ -151,8 +216,9 @@ struct Stager {
         }
     }
     /// A layer's jobs; the previous layer's are finished (finish()).
-    void start(std::vector<Job>&& js) {
-        if (js.empty()) return;
+    cudaError_t start(std::vector<Job>&& js) {
+        if (const cudaError_t e = first_error(); e != cudaSuccess) return e;
+        if (js.empty()) return cudaSuccess;
         std::lock_guard<std::mutex> lk(mu);
         jobs = std::move(js);
         if (ready_cap < jobs.size()) {
@@ -171,21 +237,32 @@ struct Stager {
         ++gen;
         head.store((uint64_t) gen << 32 | (uint64_t) jobs.size() << 16, std::memory_order_release);
         cv.notify_all();
+        return cudaSuccess;
     }
-    /// Job j's bytes, in a pinned buffer (waits for the copy).
-    const uint8_t* wait(int j) {
-        while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
-        return buf[j % kRing];
+    /// Job j's bytes, in a pinned buffer (waits for the copy), or the first event error.
+    cudaError_t wait(int j, const uint8_t*& out, const std::atomic<bool>* stop = nullptr) const {
+        out = nullptr;
+        for (;;) {
+            if (const cudaError_t e = status(stop); e != cudaSuccess) return e;
+            if (ready[(size_t) j].load(std::memory_order_acquire)) {
+                if (const cudaError_t e = status(stop); e != cudaSuccess) return e;
+                out = buf[j % kRing];
+                return cudaSuccess;
+            }
+            std::this_thread::yield();
+        }
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
     cudaError_t issued_one(int j, cudaStream_t copy) {
-        const cudaError_t e = cudaEventRecord(dma_done[j % kRing], copy);
-        if (e == cudaSuccess) issued.store(j + 1, std::memory_order_release);
-        return e;
+        if (const cudaError_t e = first_error(); e != cudaSuccess) return e;
+        if (const cudaError_t e = cudaEventRecord(dma_done[j % kRing], copy); e != cudaSuccess) return latch_error(e);
+        issued.store(j + 1, std::memory_order_release);
+        return first_error();
     }
     /// No job is running after this (the end of a layer, or an early return in the middle of one).
     void finish() {
-        head.store((uint64_t) gen << 32, std::memory_order_release);   // n = 0: nothing more to claim
+        // Close the claim generation with an acquiring RMW: a successful earlier claim's active++ precedes our wait.
+        head.exchange((uint64_t) gen << 32, std::memory_order_acq_rel);   // n = 0: nothing more to claim
         abort.store(true, std::memory_order_release);
         while (active.load(std::memory_order_acquire) != 0) std::this_thread::yield();
     }

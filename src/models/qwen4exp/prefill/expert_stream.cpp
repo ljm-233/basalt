@@ -47,7 +47,10 @@ bool Prefill::Run::Chunk::Experts::Group::start_staging() {
             if (!b) { err = "prefill: expert source has no blob"; return false; }
             js.push_back(make_job(*m.src, l, e, b, (size_t) lay.blob_size(l, e)));
         }
-        m.stager->start(std::move(js));
+        if (const cudaError_t e = m.stager->start(std::move(js)); e != cudaSuccess) {
+            err = std::string("prefill: expert host staging start: ") + cudaGetErrorString(e);
+            return false;
+        }
     }
     stager_done.st = stream_all ? nullptr : m.stager.get();
     return true;

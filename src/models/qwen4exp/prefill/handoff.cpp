@@ -11,6 +11,17 @@
 namespace basalt::prefill {
 using namespace detail;
 
+bool Prefill::Run::Chunk::finish_staging() {
+    chunk_stager_done.finish();
+    if (m.stager) {
+        if (const cudaError_t e = m.stager->first_error(); e != cudaSuccess) {
+            err = std::string("prefill: expert host staging: ") + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    return true;
+}
+
 int Prefill::Run::Chunk::finish() {
     if (!ple_land()) return -1;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
     if (issuer.joinable()) {
@@ -20,6 +31,7 @@ int Prefill::Run::Chunk::finish() {
         owner.stats_.experts_streamed += iss_streamed;
         owner.stats_.experts_dma += iss_dma;
     }
+    if (!finish_staging()) return -1;
     owner.stats_.tokens += T;
     // the rows leave the chunk in FP32: to the chunk callback, or kept for the next run.  A stage that only hands them on sends
     // the BF16 rows it has: half the bytes over both links, and the same bits (the next card would narrow them again)
@@ -81,7 +93,7 @@ bool Prefill::Run::Chunk::finish_grouped_async() {
         owner.stats_.experts_streamed += iss_streamed;
         owner.stats_.experts_dma += iss_dma;
     }
-    return true;
+    return finish_staging();
 }
 
 bool Prefill::Run::Chunk::finish_grouped_step(uint16_t* rb_dst) {

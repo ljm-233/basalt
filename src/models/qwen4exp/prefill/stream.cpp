@@ -20,14 +20,15 @@ using namespace detail;
 bool Prefill::Run::Chunk::publish_route(int64_t layer) {
     if (!route_snapshot.counts) return true;
     const size_t stride = (size_t) g.n_expert, offset = (size_t) layer * stride;
+    route_snapshot.possibly_dma = true;
     if (cudaMemcpyAsync(route_snapshot.counts + offset, m.hist + offset, stride * sizeof(uint32_t),
                         cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
         err = "prefill: could not read routing counts";
         return false;
     }
     if (cudaEventRecord(route_snapshot.ready[(size_t) layer], cs) != cudaSuccess) {
-        cudaStreamSynchronize(cs);  // the copy still owns the host row until it finishes
         err = "prefill: could not record routing readiness";
+        route_snapshot.drain();  // only a successful stream drain releases the host row
         return false;
     }
     route_snapshot.recorded.store(layer, std::memory_order_release);
@@ -51,22 +52,28 @@ bool Prefill::Run::Chunk::record_used(int sl, cudaStream_t stream) {
 }
 
 bool Prefill::Run::Chunk::stage(int sl, const StreamEntry& en, size_t bytes, bool skip, std::string& error) {
+    const auto copy_checked = [&](cudaError_t status, const char* operation) {
+        if (status != cudaSuccess && m.stager) m.stager->note_copy_error(m.copy, status);
+        return checked(status, operation, error);
+    };
     if (m.stage_live[sl] &&
-        !checked(cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0), "slot wait", error)) return false;
+        !copy_checked(cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0), "slot wait")) return false;
     if (!skip) {
         uint8_t* dst = m.stage_dev[sl];
         if (en.pdev) {
             if (peer_async) m.peer_stage.copy(dst, en.pdev, bytes, m.copy);
-            else if (!checked(cudaMemcpyPeerAsync(dst, m.device, en.pdev, remote_device, bytes, m.copy),
-                              "peer copy", error)) return false;
+            else if (!copy_checked(cudaMemcpyPeerAsync(dst, m.device, en.pdev, remote_device, bytes, m.copy),
+                                   "peer copy")) return false;
         } else {
-            const uint8_t* src = en.job < 0 ? en.blob : m.stager->wait(en.job);
-            if (!checked(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, m.copy), "upload", error)) return false;
+            const uint8_t* src = en.blob;
+            if (en.job >= 0 && !checked(m.stager->wait(en.job, src, &a_stop), "host buffer readiness", error)) return false;
+            if (en.job >= 0) m.stager->arm_copy(m.copy);
+            if (!copy_checked(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, m.copy), "upload")) return false;
             if (en.job >= 0 && !checked(m.stager->issued_one(en.job, m.copy), "host buffer release", error)) return false;
         }
     }
     // Even a skipped copy must preserve the ring dependency.
-    if (!checked(cudaEventRecord(m.copied[sl], m.copy), "copy event", error)) return false;
+    if (!copy_checked(cudaEventRecord(m.copied[sl], m.copy), "copy event")) return false;
     m.stage_live[sl] = true;
     return true;
 }
@@ -134,7 +141,7 @@ bool Prefill::Run::Chunk::start_stream() {
         for (int64_t l = c_le; l <= g.n_layers; ++l) {
             seq_start[(size_t) l] = seq.size();
         }
-        m.stager->start(std::move(js));
+        if (!checked(m.stager->start(std::move(js)), "host staging start", err)) return false;
     }
     chunk_stager_done.st = stream_all ? m.stager.get() : nullptr;
     peer_async = remote_device >= 0 && m.peer_stage.setup(remote_device, (size_t) MAXBLOB());
@@ -146,6 +153,7 @@ bool Prefill::Run::Chunk::start_stream() {
             const auto flush_copy = [&] {
                 const cudaError_t e = cudaStreamQuery(m.copy);
                 if (e == cudaErrorNotReady || checked(e, "stream query", issue_error)) return true;
+                if (m.stager) m.stager->note_copy_error(m.copy, e);
                 copies.fail(issue_error);
                 return false;
             };
