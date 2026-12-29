@@ -27,6 +27,7 @@
 #include <cerrno>
 #include <optional>
 #include "stager_wait_profile.hpp"
+#include "stager_preadv.hpp"
 
 namespace basalt::prefill {
 using namespace detail;
@@ -71,9 +72,13 @@ struct Stager {
     std::vector<std::thread> threads;
     int device = -1;
     StagerWaitProfile wait_profile;
+    int coalesce = 1;
+    std::shared_ptr<const std::vector<uint8_t>> group_len; // immutable generation snapshot; published under mu
 
     bool init(size_t blob_bytes, int nthreads, bool blocking_sync = false) {
         wait_profile.enabled = basalt::core::exp_flag("stager_wait_profile", 0) == 1.0;
+        coalesce = resolve_stager_coalesce(basalt::core::exp_flag("stager_coalesce", 1));
+        wait_profile.coalesce_enabled = coalesce == 2;
         max_io_threads = resolve_stager_io_threads(
             basalt::core::exp_flag("stager_io_threads", (double) kStagerIoThreadsDefault), nthreads);
         cudaGetDevice(&device);
@@ -167,15 +172,154 @@ struct Stager {
         return cudaSuccess;
     }
 
+    struct Claimed { int j = -1; int count = 0; };
+    Claimed claim_group(uint32_t g, const std::vector<uint8_t>& groups) {
+        const GroupClaim c = claim_group_cas(head, g, coalesce, groups);
+        return {c.j, c.count};
+    }
+    bool prepare_strict(int j) {
+        const int b = j % kRing;
+        if (j >= kRing) {
+            if (wait_profile.enabled) {
+                if (!abort.load(std::memory_order_acquire) && issued.load(std::memory_order_acquire) <= j - kRing) {
+                    StagerWaitScope scope(wait_profile, StagerWaitKind::Ring);
+                    while (!abort.load(std::memory_order_acquire) && issued.load(std::memory_order_acquire) <= j - kRing)
+                        std::this_thread::yield();
+                }
+            } else {
+                while (!abort.load(std::memory_order_acquire) && issued.load(std::memory_order_acquire) <= j - kRing)
+                    std::this_thread::yield();
+            }
+        }
+        if (abort.load(std::memory_order_acquire)) return false;
+        cudaError_t event_status;
+        if (wait_profile.enabled) {
+            StagerWaitScope scope(wait_profile, StagerWaitKind::DmaEvent);
+            event_status = cudaEventSynchronize(dma_done[b]);
+        } else {
+            event_status = cudaEventSynchronize(dma_done[b]);
+        }
+        if (event_status != cudaSuccess) latch_error(event_status);
+        return !abort.load(std::memory_order_acquire);
+    }
+    void publish_ready_job(int j) {
+        if (!abort.load(std::memory_order_acquire)) {
+            if (wait_profile.enabled) ready_published_ns[(size_t) j].store(StagerWaitProfile::wall_now(), std::memory_order_relaxed);
+            ready[(size_t) j].store(1, std::memory_order_release);
+            core::progress_beat();
+        }
+    }
+    void fallback_copy_job(int j) {
+        const Job& jb = jobs[(size_t) j];
+        if (wait_profile.enabled) {
+            wait_profile.note_fallback(StagerProducerKind::Pread, 0);
+            StagerProducerScope scope(wait_profile, StagerProducerKind::HostMemcpy);
+            std::memcpy(buf[(size_t) (j % kRing)], jb.src, jb.bytes);
+            scope.set_bytes(jb.bytes);
+        } else {
+            std::memcpy(buf[(size_t) (j % kRing)], jb.src, jb.bytes);
+        }
+    }
+    void finish_single_no_prepare(int j) {
+        const int b = j % kRing;
+        const Job& jb = jobs[(size_t) j];
+        if (jb.fd >= 0) {
+            const bool ok = wait_profile.enabled ? read_file_timed(jb, buf[b], wait_profile) : read_file(jb, buf[b]);
+            if (!ok) fallback_copy_job(j);
+        } else {
+            const size_t a = (size_t) j + kAhead;
+            if (a < jobs.size() && jobs[a].fd < 0) advise_willneed_hint(jobs[a].src, jobs[a].bytes);
+            if (wait_profile.enabled) {
+                StagerProducerScope scope(wait_profile, StagerProducerKind::HostMemcpy);
+                std::memcpy(buf[b], jb.src, jb.bytes);
+                scope.set_bytes(jb.bytes);
+            } else {
+                std::memcpy(buf[b], jb.src, jb.bytes);
+            }
+        }
+        publish_ready_job(j);
+    }
+    void work_generation_coalesced(uint32_t seen, const std::vector<uint8_t>& groups) {
+        for (;;) {
+            active.fetch_add(2, std::memory_order_acq_rel);
+            const Claimed c = claim_group(seen, groups);
+            if (c.j < 0) {
+                active.fetch_sub(2, std::memory_order_acq_rel);
+                return;
+            }
+            if (c.count == 1) active.fetch_sub(1, std::memory_order_acq_rel);
+            const int j = c.j;
+            if (!prepare_strict(j)) {
+                active.fetch_sub((uint64_t) c.count, std::memory_order_acq_rel);
+                return;
+            }
+            if (c.count == 1) {
+                finish_single_no_prepare(j);
+                active.fetch_sub(1, std::memory_order_acq_rel);
+                if (abort.load(std::memory_order_acquire)) return;
+                continue;
+            }
+            const int k = j + 1;
+            const SecondProbe probe = probe_second_buffer(k, kRing, issued, [&] {
+                const cudaError_t q = cudaEventQuery(dma_done[(size_t) (k % kRing)]);
+                if (q == cudaSuccess) return SecondProbe::Ready;
+                if (q == cudaErrorNotReady) return SecondProbe::NotReady;
+                latch_error(q);
+                return SecondProbe::OtherError;
+            });
+            if (probe != SecondProbe::Ready) {
+                if (probe == SecondProbe::OtherError) {
+                    active.fetch_sub(2, std::memory_order_acq_rel);
+                    return;
+                }
+                finish_single_no_prepare(j);
+                if (!abort.load(std::memory_order_acquire) && prepare_strict(k)) finish_single_no_prepare(k);
+                active.fetch_sub(2, std::memory_order_acq_rel);
+                if (abort.load(std::memory_order_acquire)) return;
+                continue;
+            }
+            if (wait_profile.enabled) wait_profile.note_coalesce_eligible();
+            const int b = j % kRing, b2 = k % kRing;
+            const Job& hj = jobs[(size_t) j];
+            const Job& sj = jobs[(size_t) k];
+            const PairReadResult r = read_pair_preadv(hj.fd, hj.off, buf[b], hj.bytes, buf[b2], sj.bytes,
+                                                      [&] { return abort.load(std::memory_order_acquire); },
+                                                      [&] { publish_ready_job(j); });
+            if (wait_profile.enabled) wait_profile.note_preadv_calls(r.preadv_calls, r.returned_bytes);
+            if (abort.load(std::memory_order_acquire) || r.aborted) {
+                active.fetch_sub(2, std::memory_order_acq_rel);
+                return;
+            }
+            if (!r.head_complete) {
+                fallback_copy_job(j);
+                publish_ready_job(j);
+            }
+            if (r.second_complete) {
+                if (wait_profile.enabled) wait_profile.note_coalesce_job();
+                publish_ready_job(k);
+            } else {
+                fallback_copy_job(k);
+                publish_ready_job(k);
+            }
+            active.fetch_sub(2, std::memory_order_acq_rel);
+            if (abort.load(std::memory_order_acquire)) return;
+        }
+    }
     void work() {
         cudaSetDevice(device);
         uint32_t seen = 0;
         for (;;) {
+            std::shared_ptr<const std::vector<uint8_t>> groups;
             {
                 std::unique_lock<std::mutex> lk(mu);
                 cv.wait(lk, [&] { return quit || gen != seen; });
                 if (quit) return;
                 seen = gen;
+                if (coalesce == 2) groups = group_len;
+            }
+            if (groups) {
+                work_generation_coalesced(seen, *groups);
+                continue;
             }
             for (;;) {
                 active.fetch_add(1, std::memory_order_acq_rel);
@@ -306,6 +450,17 @@ struct Stager {
                 ready_published_ns.reset(new std::atomic<uint64_t>[ready_published_cap]);
             }
             for (size_t i = 0; i < jobs.size(); ++i) ready_published_ns[i].store(0, std::memory_order_relaxed);
+        }
+        if (coalesce == 2) {
+            auto groups = std::make_shared<std::vector<uint8_t>>(jobs.size(), 1);
+            for (size_t i = 0; i + 1 < jobs.size(); ++i) {
+                const Job& a = jobs[i];
+                const Job& b = jobs[i + 1];
+                if (stager_pair_descriptor_eligible(a.fd, a.off, a.bytes, b.fd, b.off, b.bytes)) (*groups)[i] = 2;
+            }
+            group_len = std::move(groups);
+        } else {
+            group_len.reset();
         }
         bool any_file = false;
         for (size_t i = 0; i < jobs.size(); ++i) {

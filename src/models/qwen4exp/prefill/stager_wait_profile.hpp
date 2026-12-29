@@ -51,7 +51,12 @@ struct StagerWaitProfile {
     static constexpr size_t kProducerKinds = (size_t) StagerProducerKind::Count;
     mutable std::array<Stat, kKinds> stats{};
     mutable std::array<ProducerStat, kProducerKinds> producer{};
+    mutable std::atomic<uint64_t> coalesce_eligible_jobs{0};
+    mutable std::atomic<uint64_t> coalesce_jobs{0};
+    mutable std::atomic<uint64_t> preadv_calls{0};
+    mutable std::atomic<uint64_t> preadv_bytes{0};
     bool enabled = false;
+    bool coalesce_enabled = false;
 
     static uint64_t wall_now() noexcept {
         return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -99,6 +104,16 @@ struct StagerWaitProfile {
         ProducerStat& s = producer[(size_t) StagerProducerKind::SubmitGap];
         s.count.fetch_add(1, std::memory_order_relaxed);
         s.wall_ns.fetch_add(wall_ns, std::memory_order_relaxed);
+    }
+    void note_coalesce_eligible() const noexcept {
+        coalesce_eligible_jobs.fetch_add(1, std::memory_order_relaxed);
+    }
+    void note_coalesce_job() const noexcept {
+        coalesce_jobs.fetch_add(1, std::memory_order_relaxed);
+    }
+    void note_preadv_calls(uint64_t calls, uint64_t bytes) const noexcept {
+        if (calls) preadv_calls.fetch_add(calls, std::memory_order_relaxed);
+        if (bytes) preadv_bytes.fetch_add(bytes, std::memory_order_relaxed);
     }
     std::string format() const {
         if (!enabled) return {};
@@ -152,6 +167,22 @@ struct StagerWaitProfile {
                 else
                     std::snprintf(buf, sizeof buf, "%s bytes:%llu %s", pnames[i], (unsigned long long) bytes, body);
             }
+            if (!out.empty()) out += ' ';
+            out += buf;
+        }
+        if (coalesce_enabled) {
+            const uint64_t calls = producer[(size_t) StagerProducerKind::Pread].calls.load(std::memory_order_relaxed) +
+                                   preadv_calls.load(std::memory_order_relaxed);
+            const uint64_t bytes = producer[(size_t) StagerProducerKind::Pread].bytes.load(std::memory_order_relaxed) +
+                                   preadv_bytes.load(std::memory_order_relaxed);
+            char buf[300];
+            std::snprintf(buf, sizeof buf,
+                          "coalesce=eligible:%llu coalesced:%llu preadv_calls:%llu preadv_bytes:%llu io_calls:%llu io_bytes:%llu",
+                          (unsigned long long) coalesce_eligible_jobs.load(std::memory_order_relaxed),
+                          (unsigned long long) coalesce_jobs.load(std::memory_order_relaxed),
+                          (unsigned long long) preadv_calls.load(std::memory_order_relaxed),
+                          (unsigned long long) preadv_bytes.load(std::memory_order_relaxed),
+                          (unsigned long long) calls, (unsigned long long) bytes);
             if (!out.empty()) out += ' ';
             out += buf;
         }
