@@ -265,7 +265,10 @@ public:
     /// Same return, optionally accumulating wall time spent inside platform::bring_in.
     bool refill_queued(ExpertSource& src, const std::vector<std::pair<int32_t, int32_t>>& fills,
                        std::string& err, double* bring_ms);
-    bool sync_queued(std::string& err);
+    /// With `drain_on_failure`, confirm completion or retire before the caller can reuse the slots.
+    /// A failed stream wait still returns false after a successful device drain. The default keeps the
+    /// old one-argument calling contract unchanged.
+    bool sync_queued(std::string& err, bool drain_on_failure = false);
 
     /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS
     /// THE CACHE HOLDS THE EXPERT IT CLAIMS TO.**  A slot table that is right about indices and wrong about
@@ -283,10 +286,15 @@ private:
     void release_segmented();
     /// On an integrated GPU a pageable `host_blob` is copied into a page-locked buffer and points there on return.
     bool bounce(const uint8_t*& host_blob, size_t n, std::string& err);
+    /// Stream drain with device fallback; retires on a double failure and clears queued state only after proof.
+    void drain_queued(const char* why, bool progress) noexcept;
     static constexpr int kBounce = 8;   // blobs copied between two waits
     uint8_t* bounce_ = nullptr;
     int bounce_used_ = 0;
     bool bounce_failed_ = false;
+    /// A cudaMemcpyAsync call was attempted and no successful drain has cleared it. Set before the call:
+    /// an API error may still have queued work, so refill failure drains conservatively when this is set.
+    bool copy_inflight_ = false;
     uint8_t* base_ = nullptr;
     bool shared_requested_ = false;
     uint64_t shared_bytes_ = 0;

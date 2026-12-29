@@ -459,7 +459,8 @@ void Engine::vis_detach() {
     if (vis_attached_tokens > 0) vis_enc.detach();
     vis_attached_tokens = 0;
     std::string e;
-    if (!p.lent.empty() && !(p.cache->refill_queued(*srcp, p.lent, e) && p.cache->sync_queued(e))) {
+    if (!p.lent.empty() && !(p.cache->refill_queued(*srcp, p.lent, e) &&
+                              p.cache->sync_queued(e, /*drain_on_failure=*/true))) {
         basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
         return;
     }

@@ -6,6 +6,7 @@
 #include "basalt/core/expert_source.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/process.hpp"
 
 #include <cuda_runtime.h>
 #include "basalt/core/vmm.hpp"
@@ -488,10 +489,10 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
 }
 
 void ExpertCache::close() {
-    if (bounce_ != nullptr) {
-        (void) cudaStreamSynchronize((cudaStream_t) 0);
-        (void) cudaFreeHost(bounce_);
-    }
+    // A close can follow an old caller's failed sync; never release bounce/base while copies may still be in flight.
+    // Once a successful sync has cleared copy_inflight_, ordinary close adds no wait; bounce is freed directly.
+    if (copy_inflight_) drain_queued("close", false);
+    if (bounce_ != nullptr) (void) cudaFreeHost(bounce_);
     bounce_ = nullptr;
     bounce_used_ = 0;
     bounce_failed_ = false;
@@ -646,6 +647,8 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
         return false;
     }
     if (!bounce(host_blob, n, err)) return false;
+    // Set before the API call: a reported failure may still have queued work on the stream.
+    copy_inflight_ = true;
     const cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
@@ -655,6 +658,23 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
     return true;
 }
 
+[[noreturn]] static void end_failed_refill(const char*, cudaError_t, cudaError_t) noexcept {
+    // This platform has no hard-exit deadline. Do not call a possibly blocking log or end_engine from the
+    // failed-drain path: retirement here is the old immediate hard exit.
+    basalt::platform::hard_exit(1);
+}
+
+void ExpertCache::drain_queued(const char* why, bool progress) noexcept {
+    const cudaError_t stream_error = cudaStreamSynchronize((cudaStream_t) 0);
+    if (stream_error != cudaSuccess) {
+        const cudaError_t device_error = cudaDeviceSynchronize();
+        if (device_error != cudaSuccess) end_failed_refill(why, stream_error, device_error);
+    }
+    bounce_used_ = 0;
+    copy_inflight_ = false;
+    if (stream_error == cudaSuccess && progress) progress_beat();
+}
+
 bool ExpertCache::refill_queued(ExpertSource& src, const std::vector<std::pair<int32_t, int32_t>>& fills,
                                 std::string& err) {
     return refill_queued(src, fills, err, nullptr);
@@ -662,36 +682,64 @@ bool ExpertCache::refill_queued(ExpertSource& src, const std::vector<std::pair<i
 
 bool ExpertCache::refill_queued(ExpertSource& src, const std::vector<std::pair<int32_t, int32_t>>& fills,
                                 std::string& err, double* bring_ms) {
+    // An interrupted refill must not keep writing into slots that still belong to the borrower.
+    bool accepted = false;
+    const auto drain = [&](const char* why) noexcept {
+        if (!accepted && !copy_inflight_) return;
+        drain_queued(why, true);
+    };
     constexpr uint64_t kBatch = 256ull << 20;   // a batch is copied before the next pages come in and can push it out
     const auto& lay = kernels::cpu::expert_layout();
-    for (size_t from = 0, to = 0; from < fills.size(); from = to) {
-        std::vector<platform::ViewRange> blobs, mapped;
-        for (uint64_t bytes = 0; to < fills.size() && bytes < kBatch; ++to) {
-            const int64_t layer = fills[to].first / n_expert_, expert = fills[to].first % n_expert_;
-            blobs.push_back({src.blob(layer, expert), lay.blob_size(layer, expert)});
-            if (blobs.back().p == nullptr) { err = "an expert has no host copy"; return false; }
-            if (src.resident_blob(layer, expert) == nullptr) mapped.push_back(blobs.back());
-            bytes += blobs.back().bytes;
+    try {
+        for (size_t from = 0, to = 0; from < fills.size(); from = to) {
+            std::vector<platform::ViewRange> blobs, mapped;
+            for (uint64_t bytes = 0; to < fills.size() && bytes < kBatch; ++to) {
+                const int64_t layer = fills[to].first / n_expert_, expert = fills[to].first % n_expert_;
+                blobs.push_back({src.blob(layer, expert), lay.blob_size(layer, expert)});
+                if (blobs.back().p == nullptr) {
+                    err = "an expert has no host copy";
+                    drain(err.c_str());
+                    return false;
+                }
+                if (src.resident_blob(layer, expert) == nullptr) mapped.push_back(blobs.back());
+                bytes += blobs.back().bytes;
+            }
+            using Clock = std::chrono::steady_clock;
+            const auto start = bring_ms ? Clock::now() : Clock::time_point{};
+            platform::bring_in(mapped);
+            if (bring_ms) *bring_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            progress_beat();
+            for (size_t k = from; k < to; ++k) {
+                const platform::ViewRange& b = blobs[k - from];
+                if (!fill_slot_queued(fills[k].second, (const uint8_t*) b.p, err, (int64_t) b.bytes)) {
+                    drain(err.c_str());
+                    return false;
+                }
+                accepted = true;
+            }
+            progress_beat();
         }
-        using Clock = std::chrono::steady_clock;
-        const auto start = bring_ms ? Clock::now() : Clock::time_point{};
-        platform::bring_in(mapped);
-        if (bring_ms) *bring_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-        for (size_t k = from; k < to; ++k) {
-            const platform::ViewRange& b = blobs[k - from];
-            if (!fill_slot_queued(fills[k].second, (const uint8_t*) b.p, err, (int64_t) b.bytes)) return false;
-        }
+    } catch (...) {
+        drain("host exception while preparing or submitting copies");
+        throw;
     }
     return true;
 }
 
-bool ExpertCache::sync_queued(std::string& err) {
+bool ExpertCache::sync_queued(std::string& err, bool drain_on_failure) {
     const cudaError_t e = cudaStreamSynchronize((cudaStream_t) 0);
     if (e != cudaSuccess) {
+        if (drain_on_failure) {
+            const cudaError_t device_error = cudaDeviceSynchronize();
+            if (device_error != cudaSuccess) end_failed_refill("completion wait", e, device_error);
+            bounce_used_ = 0;
+            copy_inflight_ = false;
+        }
         err = std::string("ExpertCache::sync_queued: ") + cudaGetErrorString(e);
         return false;
     }
     bounce_used_ = 0;
+    copy_inflight_ = false;
     progress_beat();   // the queued blobs have landed: a long refill is not a stall
     return true;
 }

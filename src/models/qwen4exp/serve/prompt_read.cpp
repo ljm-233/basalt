@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "admission.hpp"
 #include "prompt_read.hpp"
+#include "prompt_refill.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
 #include "tp_prompt_coord.hpp"
@@ -78,37 +79,41 @@ struct Engine::LoanEvents {
 // its own cache and its own device - a slot refilled into the wrong cache would leave that stage's cache
 // holding an expert it does not own, which is silent and produces plausible tokens.
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
-bool PromptRead::refill_issue(PfPart& p, std::string& e, bool assign,
+bool PromptRead::refill_issue(PfPart& p, std::string& e,
                               const std::vector<LentEntry>* order, double* bring_ms) {
     const basalt::core::OnDevice on(p.dev);
-    if (!p.cache->refill_queued(*rt_.srcp, order ? *order : p.lent, e, bring_ms)) return false;
-    if (assign)
-        for (const auto& [i, slot] : p.lent) rt_.host_res[(size_t) i] = slot;
-    return true;
+    // Queue only: host_res and the lent list are published after a successful sync_queued(..., true).
+    return p.cache->refill_queued(*rt_.srcp, order ? *order : p.lent, e, bring_ms);
 }
 
 bool PromptRead::refill_wait(PfPart& p, std::string& e) {
     const basalt::core::OnDevice on(p.dev);
-    if (!p.cache->sync_queued(e)) return false;
+    // Drain on failure before any caller can reuse the slots; do not publish or clear the loan here.
+    return p.cache->sync_queued(e, /*drain_on_failure=*/true);
+}
+
+void PromptRead::refill_publish(PfPart& p) {
+    for (const auto& [i, slot] : p.lent) rt_.host_res[(size_t) i] = slot;
     p.lent.clear();
     p.lent_chunk = 0;
-    return true;
 }
 
 bool PromptRead::refill_one(PfPart& p, std::string& e) {
     if (p.lent.empty()) return true;
     if (ov_copied) {
-        for (const auto& [i, slot] : p.lent) rt_.host_res[(size_t) i] = slot;
-        p.lent.clear();
-        p.lent_chunk = 0;
+        refill_publish(p);
         ov_copied = false;
         return true;
     }
     static const bool first = basalt::core::exp_flag("refill_hot_first") == 1;
     static const bool stats = basalt::core::exp_flag("refill_hot_stats") == 1;
     if ((!first && !stats) || rt_.o.gpus.mode != basalt::program::GpuMode::One || rt_.g.n_expert <= 0 ||
-        rt_.pf_parts.size() != 1 || p.cache != &rt_.xcache || rt_.srcp != &rt_.src)
-        return refill_issue(p, e) && refill_wait(p, e);
+        rt_.pf_parts.size() != 1 || p.cache != &rt_.xcache || rt_.srcp != &rt_.src) {
+        if (!refill_issue(p, e)) return false;
+        if (!refill_wait(p, e)) return false;
+        refill_publish(p);
+        return true;
+    }
 
     // Snapshot before the first bring_in can evict later batches. A probe is not a physical I/O counter.
     using Clock = std::chrono::steady_clock;
@@ -127,10 +132,17 @@ bool PromptRead::refill_one(PfPart& p, std::string& e) {
         (ready ? hot : cold) += bytes;
         return ready;
     });
-    if (missing || order.empty() || (!hot && !cold)) return refill_issue(p, e) && refill_wait(p, e);
+    if (missing || order.empty() || (!hot && !cold)) {
+        if (!refill_issue(p, e)) return false;
+        if (!refill_wait(p, e)) return false;
+        refill_publish(p);
+        return true;
+    }
     const double scan_ms = stats ? Ms(Clock::now() - start).count() : 0;
     double bring_ms = 0;
-    const bool ok = refill_issue(p, e, true, first ? &order : nullptr, stats ? &bring_ms : nullptr) && refill_wait(p, e);
+    bool ok = refill_issue(p, e, first ? &order : nullptr, stats ? &bring_ms : nullptr);
+    if (ok) ok = refill_wait(p, e);
+    if (ok) refill_publish(p);
     if (stats)
         basalt::log::info("basalt batch", "sync refill hot_first=%d slots=%zu unmapped=%zu hot_bytes=%llu "
                           "cold_bytes=%llu scan_ms=%.3f bring_ms=%.3f return_ms=%.3f ok=%d",
@@ -160,16 +172,26 @@ bool PromptRead::refill(std::string& e) {
     int64_t n_parts = 0;
     for (PfPart& p : rt_.pf_parts)
         if (!p.lent.empty()) ++n_parts;
+    if (n_parts == 0) {
+        ov_copied = false;
+        return true;
+    }
     if (n_parts > 1) {
+        std::vector<PfPart*> parts;
+        parts.reserve((size_t) n_parts);
         for (PfPart& p : rt_.pf_parts)
-            if (!p.lent.empty() && !refill_issue(p, e)) return false;
-        for (PfPart& p : rt_.pf_parts)
-            if (!p.lent.empty() && !refill_wait(p, e)) return false;
+            if (!p.lent.empty()) parts.push_back(&p);
+        const bool ok = prompt_refill::refill_parts(
+            parts,
+            [&](PfPart& p, std::string& err) { return refill_issue(p, err); },
+            [&](PfPart& p, std::string& err) { return refill_wait(p, err); },
+            [&](PfPart& p) { refill_publish(p); }, e);
+        if (!ok) return false;
     } else {
         for (PfPart& p : rt_.pf_parts)
             if (!p.lent.empty() && !refill_one(p, e)) return false;
     }
-    if (n_parts > 0) rt_.res_upload();
+    rt_.res_upload();
     ov_copied = false;
     return true;
 }
@@ -644,14 +666,17 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             // marking loop (xq_drain's) would advertise prompt-buffer bytes as expert weights
             if (!ov_copied) {
                 serve_loans::LoanSplit split = serve_loans::split_loan(p.lent, first);
+                // Allocate before changing the original loan: reattaching again after a failure must not allocate.
+                split.back.reserve(p.lent.size());
                 again = std::move(split.again);
                 p.lent = std::move(split.back);
             }
             // only this participant's loan goes back: `refill` would return the other participants'
             // loans too, and their buffers are still laid out in their caches - marking those slots
             // resident again would hand the next window a prompt buffer in place of an expert
-            if (!refill_one(p, e)) return false;
-            for (const auto& t : again) p.lent.emplace_back(t);
+            const bool refilled = prompt_refill::refill_one_keep_again(
+                p, again, [&](PfPart& q, std::string& err) { return refill_one(q, err); }, e);
+            if (!refilled) return false;
         }
         const basalt::core::OnDevice on(p.dev);
         if (beside_ && &p == &rt_.pf_parts[0] && p.lent.empty()) {
