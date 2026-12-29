@@ -3,6 +3,7 @@
 
 #include "prefix_anchor.hpp"
 #include "state.hpp"
+#include "basalt/core/decode_parts_diag.hpp"
 
 namespace basalt::program::serve {
 
@@ -151,6 +152,8 @@ protected:
         if (first_token_timing && !first_token_timing->emitted) first_token_timing->mark(phase, Clock::now());
     }
     double decode_ms{};
+    /// --decode-timing: fixed small per-request decode-parts accumulator (no timers of its own).
+    basalt::core::DecodePartsDiag decode_parts_diag_{};
     Clock::time_point d0{};
     int64_t fresh{};
     int64_t read_n{};

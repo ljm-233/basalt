@@ -11,6 +11,7 @@
 #include "window_guards.hpp"
 #include "basalt/core/trace.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/core/diag.hpp"
 
 namespace basalt::program::serve {
 
@@ -18,6 +19,7 @@ template <class B>
 Flow Request::decode_loop(B& b) {
     using Host = basalt::core::DecodeHostTiming;
     constexpr bool kSpec = B::kSpeculates;
+    if (basalt::core::diagnostics().decode_timing) decode_parts_diag_.reset();
     mark_first_phase(FirstTokenTiming::Other);
     if (const Flow flow = b.decode_begin(); flow != Flow::proceed) return flow;
     const bool ppl_forced = ppl != nullptr && req_ppl_force != 0;   // a fixed-text replay: draft as decode does, judge against the base
@@ -280,7 +282,11 @@ Flow Request::decode_loop(B& b) {
         rec.command_ms = 0;   // the solo request owns the command thread between its windows: nothing else ran
         rec.have_parts = have_parts;
         if (have_parts) rec.parts = parts_diff(wp1, wp0);
-        rec.excluded = first_win || b.window_cold();
+        const bool cold_win = !first_win && b.window_cold();
+        rec.excluded = first_win || cold_win;
+        if (basalt::core::diagnostics().decode_timing)
+            decode_parts_diag_.record(first_win, cold_win, have_parts, rec.window_ms, rec.kv_ms, rec.emit_ms,
+                                      rec.parts);
         if (runtime_.gaps.on_window(rec)) basalt::core::trace::mark(basalt::core::trace::Site::gap_over_bar, (int64_t) rec.gap_ms);
         runtime_.trace_on_gap(rec);   // --trace-gap-ms: a gap this long dumps the flight recorder
         prev_emit = emitted;

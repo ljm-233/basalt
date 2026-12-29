@@ -397,6 +397,7 @@ bool Engine::commit_settle(int c, std::string& e) {
 }
 
 bool Engine::window_parts(basalt::core::WindowParts& p) const {
+    p = {};  // output is a snapshot, not an accumulator; callers may reuse the same object
     // both chains' stages: the dedup guards against the two chains overlapping or a chain cycling (ver_same can be
     // its own next with split_same), so no Verifier is summed twice and a cycle stops the walk instead of looping
     const basalt::core::Verifier* seen[16];

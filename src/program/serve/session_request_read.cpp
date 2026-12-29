@@ -870,6 +870,13 @@ Flow SessionRequest::complete_begin() {
                       phases.c_str(), (double) (adapt.worker_ns - adapt0_.worker_ns) / (w * 1e6),
                       (double) (adapt.in_bytes - adapt0_.in_bytes) / 1048576.0,
                       (double) (adapt.out_bytes - adapt0_.out_bytes) / 1048576.0);
+    try {   // optional per-request parts line: never changes the request flow
+        const std::string parts = decode_parts_diag_.format((long long) windows,
+                                                             batch_first || runtime_.admit_slot >= 0, cancelled);
+        if (!parts.empty()) basalt::log::info("basalt decode parts", "%s", parts.c_str());
+    } catch (...) {
+        // Diagnostics must not fail or alter the request when its optional line cannot be formatted.
+    }
     return Flow::proceed;
 }
 
