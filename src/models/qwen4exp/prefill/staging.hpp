@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
@@ -24,6 +25,8 @@
 #include <mutex>
 #include <condition_variable>
 #include <cerrno>
+#include <optional>
+#include "stager_wait_profile.hpp"
 
 namespace basalt::prefill {
 using namespace detail;
@@ -49,6 +52,10 @@ struct Stager {
     std::vector<Job> jobs;
     std::unique_ptr<std::atomic<int>[]> ready;
     size_t ready_cap = 0;
+    // Producer diagnostics only (allocated/written when stager_wait_profile=1).
+    std::unique_ptr<std::atomic<uint64_t>[]> ready_published_ns;
+    size_t ready_published_cap = 0;
+    int max_io_threads = kStagerIoThreadsDefault;
     // gen << 32 | n << 16 | next index: a claim is a CAS on the generation it woke for (a thread late from the
     // previous layer can never take a job of this one)
     std::atomic<uint64_t> head{0};
@@ -63,8 +70,12 @@ struct Stager {
     std::condition_variable cv;
     std::vector<std::thread> threads;
     int device = -1;
+    StagerWaitProfile wait_profile;
 
     bool init(size_t blob_bytes, int nthreads, bool blocking_sync = false) {
+        wait_profile.enabled = basalt::core::exp_flag("stager_wait_profile", 0) == 1.0;
+        max_io_threads = resolve_stager_io_threads(
+            basalt::core::exp_flag("stager_io_threads", (double) kStagerIoThreadsDefault), nthreads);
         cudaGetDevice(&device);
         const unsigned event_flags = cudaEventDisableTiming | (blocking_sync ? cudaEventBlockingSync : 0u);
         buf.assign((size_t) kRing, nullptr);
@@ -94,6 +105,13 @@ struct Stager {
             if (dma_done[i]) cudaEventDestroy(dma_done[i]);
         for (size_t i = 0; i < buf.size(); ++i)
             if (buf[i] && i < pinned.size() && pinned[i]) cudaFreeHost(buf[i]);
+        if (wait_profile.enabled) {
+            // Optional telemetry must never terminate cleanup on allocation or logging failure.
+            try {
+                const std::string line = wait_profile.format();
+                if (!line.empty()) basalt::log::info("basalt prefill", "stager wait profile: %s", line.c_str());
+            } catch (...) {}
+        }
     }
     cudaError_t first_error() const { return failure.load(std::memory_order_acquire); }
 
@@ -164,9 +182,18 @@ struct Stager {
                 const int j = claim(seen);
                 if (j < 0) { active.fetch_sub(1, std::memory_order_acq_rel); break; }
                 const int b = j % kRing;
-                if (j >= kRing)   // job j - kRing's DMA from this buffer is queued
-                    while (!abort.load(std::memory_order_acquire) && issued.load(std::memory_order_acquire) <= j - kRing)
-                        std::this_thread::yield();
+                if (j >= kRing) {   // job j - kRing's DMA from this buffer is queued
+                    if (wait_profile.enabled) {
+                        if (!abort.load(std::memory_order_acquire) && issued.load(std::memory_order_acquire) <= j - kRing) {
+                            StagerWaitScope scope(wait_profile, StagerWaitKind::Ring);
+                            while (!abort.load(std::memory_order_acquire) && issued.load(std::memory_order_acquire) <= j - kRing)
+                                std::this_thread::yield();
+                        }
+                    } else {
+                        while (!abort.load(std::memory_order_acquire) && issued.load(std::memory_order_acquire) <= j - kRing)
+                            std::this_thread::yield();
+                    }
+                }
                 if (abort.load(std::memory_order_acquire)) {
                     active.fetch_sub(1, std::memory_order_acq_rel);
                     break;
@@ -174,20 +201,44 @@ struct Stager {
                 // and done - for a generation's first kRing jobs that is the previous generation's last DMA from
                 // the buffer, which nothing else waits for when a chunk ends without a sync (no MTP) or the DMA
                 // was a ring entry the routing skipped (an event never recorded returns at once)
-                if (const cudaError_t e = cudaEventSynchronize(dma_done[b]); e != cudaSuccess) latch_error(e);
+                cudaError_t event_status;
+                if (wait_profile.enabled) {
+                    StagerWaitScope scope(wait_profile, StagerWaitKind::DmaEvent);
+                    event_status = cudaEventSynchronize(dma_done[b]);
+                } else {
+                    event_status = cudaEventSynchronize(dma_done[b]);
+                }
+                if (event_status != cudaSuccess) latch_error(event_status);
                 if (abort.load(std::memory_order_acquire)) {
                     active.fetch_sub(1, std::memory_order_acq_rel);
                     break;
                 }
                 const Job& jb = jobs[(size_t) j];
                 if (jb.fd >= 0) {
-                    if (!read_file(jb, buf[b])) std::memcpy(buf[b], jb.src, jb.bytes);   // the mapping as the fallback
+                    const bool ok = wait_profile.enabled ? read_file_timed(jb, buf[b], wait_profile) : read_file(jb, buf[b]);
+                    if (!ok) {
+                        if (wait_profile.enabled) {
+                            wait_profile.note_fallback(StagerProducerKind::Pread, 0);
+                            StagerProducerScope scope(wait_profile, StagerProducerKind::HostMemcpy);
+                            std::memcpy(buf[b], jb.src, jb.bytes);   // the mapping as the fallback
+                            scope.set_bytes(jb.bytes);
+                        } else {
+                            std::memcpy(buf[b], jb.src, jb.bytes);
+                        }
+                    }
                 } else {
                     const size_t a = (size_t) j + kAhead;
-                    if (a < jobs.size() && jobs[a].fd < 0) basalt::platform::advise_willneed(jobs[a].src, jobs[a].bytes);
-                    std::memcpy(buf[b], jb.src, jb.bytes);
+                    if (a < jobs.size() && jobs[a].fd < 0) advise_willneed_hint(jobs[a].src, jobs[a].bytes);
+                    if (wait_profile.enabled) {
+                        StagerProducerScope scope(wait_profile, StagerProducerKind::HostMemcpy);
+                        std::memcpy(buf[b], jb.src, jb.bytes);
+                        scope.set_bytes(jb.bytes);
+                    } else {
+                        std::memcpy(buf[b], jb.src, jb.bytes);
+                    }
                 }
                 if (!abort.load(std::memory_order_acquire)) {
+                    if (wait_profile.enabled) ready_published_ns[(size_t) j].store(StagerWaitProfile::wall_now(), std::memory_order_relaxed);
                     ready[(size_t) j].store(1, std::memory_order_release);
                     core::progress_beat();   // an expert's blob is on its way: the drive is behind us, not stopped
                 }
@@ -205,6 +256,29 @@ struct Stager {
             done += (size_t) n;
         }
         return true;
+    }
+    bool read_file_timed(const Job& jb, uint8_t* dst, const StagerWaitProfile& prof) {
+        StagerProducerScope job_scope(prof, StagerProducerKind::Pread);
+        size_t done = 0;
+        while (done < jb.bytes) {
+            const int64_t n = basalt::platform::pread(jb.fd, dst + done, jb.bytes - done, jb.off + done);
+            const bool interrupted = n < 0 && errno == EINTR;
+            if (n > 0) prof.note_pread_call((uint64_t) n, false);
+            else prof.note_pread_call(0, !interrupted);
+            if (interrupted) continue;
+            if (n <= 0) return false;
+            done += (size_t) n;
+        }
+        return true;
+    }
+    void advise_willneed_hint(const uint8_t* p, size_t bytes) {
+        if (wait_profile.enabled) {
+            StagerProducerScope scope(wait_profile, StagerProducerKind::Willneed);
+            basalt::platform::advise_willneed(p, bytes);
+            scope.set_bytes(bytes);   // logical advised range, not storage bytes
+        } else {
+            basalt::platform::advise_willneed(p, bytes);
+        }
     }
     int claim(uint32_t g) {
         uint64_t cur = head.load(std::memory_order_acquire);
@@ -226,12 +300,19 @@ struct Stager {
             ready.reset(new std::atomic<int>[ready_cap]);
         }
         for (size_t i = 0; i < jobs.size(); ++i) ready[i].store(0, std::memory_order_relaxed);
+        if (wait_profile.enabled) {
+            if (ready_published_cap < jobs.size()) {
+                ready_published_cap = jobs.size() * 2;
+                ready_published_ns.reset(new std::atomic<uint64_t>[ready_published_cap]);
+            }
+            for (size_t i = 0; i < jobs.size(); ++i) ready_published_ns[i].store(0, std::memory_order_relaxed);
+        }
         bool any_file = false;
         for (size_t i = 0; i < jobs.size(); ++i) {
             if (jobs[i].fd >= 0) any_file = true;
-            else if (i < kAhead) basalt::platform::advise_willneed(jobs[i].src, jobs[i].bytes);
+            else if (i < kAhead) advise_willneed_hint(jobs[i].src, jobs[i].bytes);
         }
-        while (any_file && (int) threads.size() < kIoThreads) threads.emplace_back([this] { work(); });
+        while (any_file && (int) threads.size() < max_io_threads) threads.emplace_back([this] { work(); });
         abort.store(false, std::memory_order_relaxed);
         issued.store(0);
         ++gen;
@@ -242,6 +323,18 @@ struct Stager {
     /// Job j's bytes, in a pinned buffer (waits for the copy), or the first event error.
     cudaError_t wait(int j, const uint8_t*& out, const std::atomic<bool>* stop = nullptr) const {
         out = nullptr;
+        if (!wait_profile.enabled) {
+            for (;;) {
+                if (const cudaError_t e = status(stop); e != cudaSuccess) return e;
+                if (ready[(size_t) j].load(std::memory_order_acquire)) {
+                    if (const cudaError_t e = status(stop); e != cudaSuccess) return e;
+                    out = buf[j % kRing];
+                    return cudaSuccess;
+                }
+                std::this_thread::yield();
+            }
+        }
+        std::optional<StagerWaitScope> scope;
         for (;;) {
             if (const cudaError_t e = status(stop); e != cudaSuccess) return e;
             if (ready[(size_t) j].load(std::memory_order_acquire)) {
@@ -249,12 +342,21 @@ struct Stager {
                 out = buf[j % kRing];
                 return cudaSuccess;
             }
+            if (!scope) scope.emplace(wait_profile, StagerWaitKind::Ready);
             std::this_thread::yield();
         }
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
     cudaError_t issued_one(int j, cudaStream_t copy) {
         if (const cudaError_t e = first_error(); e != cudaSuccess) return e;
+        if (wait_profile.enabled && (size_t) j < ready_published_cap) {
+            const uint64_t ready_ns = ready_published_ns[(size_t) j].load(std::memory_order_relaxed);
+            if (ready_ns != 0) {
+                const uint64_t now = StagerWaitProfile::wall_now();
+                if (now >= ready_ns) wait_profile.record_submit_gap(now - ready_ns);
+                ready_published_ns[(size_t) j].store(0, std::memory_order_relaxed);
+            }
+        }
         if (const cudaError_t e = cudaEventRecord(dma_done[j % kRing], copy); e != cudaSuccess) return latch_error(e);
         issued.store(j + 1, std::memory_order_release);
         return first_error();
@@ -264,7 +366,14 @@ struct Stager {
         // Close the claim generation with an acquiring RMW: a successful earlier claim's active++ precedes our wait.
         head.exchange((uint64_t) gen << 32, std::memory_order_acq_rel);   // n = 0: nothing more to claim
         abort.store(true, std::memory_order_release);
-        while (active.load(std::memory_order_acquire) != 0) std::this_thread::yield();
+        if (wait_profile.enabled) {
+            if (active.load(std::memory_order_acquire) != 0) {
+                StagerWaitScope scope(wait_profile, StagerWaitKind::Finish);
+                while (active.load(std::memory_order_acquire) != 0) std::this_thread::yield();
+            }
+        } else {
+            while (active.load(std::memory_order_acquire) != 0) std::this_thread::yield();
+        }
     }
 };
 // A stager job for the expert's blob `b`: read from the model file when that is where it lives.
