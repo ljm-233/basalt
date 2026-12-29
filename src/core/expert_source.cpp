@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -17,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -688,6 +690,32 @@ void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) 
     if (ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
     std::lock_guard<std::mutex> wg(advise_mu_);
     if (base_ == nullptr) return;
+#if defined(__linux__)
+    // Optional experiment: issue the same hints on the calling thread.
+    // The ordinary asynchronous queue remains the default.
+    static const bool inline_advice = []() noexcept {
+        try {
+            for (const auto& [key, value] : basalt::core::diagnostics().exp)
+                if (key == "decode_inline_advice") return value == 1.0;
+        } catch (...) {}
+        return false;
+    }();
+    if (inline_advice && n <= 128) {
+        try {
+            std::array<std::pair<int32_t, int32_t>, 128> pairs;
+            for (int64_t i = 0; i < n; ++i) pairs[(size_t) i] = {(int32_t) layer, ids[i]};
+            static const bool reported = [] {
+                basalt::log::info("basalt advice experiment", "inline caller hint actually selected");
+                return true;
+            }();
+            (void) reported;
+            (void) advise_pairs(pairs.data(), n);
+        } catch (...) {
+            // Hint failure is optional: first-touch demand reads still work.
+        }
+        return;
+    }
+#endif
     if (!advise_worker_) advise_worker_.reset(new AdviseWorker(this));
     AdviseWorker& w = *advise_worker_;
     {
