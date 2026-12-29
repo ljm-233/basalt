@@ -3,6 +3,7 @@
 // reads (with the keep-alive and injected delays mixed in). Every row must equal its single-row read and the
 // table's own bytes, every ticket must be collected exactly once, and closing with tickets in flight must return.
 #include "basalt/ngram/ple_reader.hpp"
+#include "basalt/core/progress.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -229,6 +230,47 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
         }
     }
 
+    // Each row read that lands beats the watchdog and a keep-alive read does not; the stall line counts what is out.
+    {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.stall_line().empty(), "a closed reader has a stall line");
+        CHECK(rd.open(path.string(), kHeader, kRows, 16, 0, err, rb), "open: %s", err.c_str());
+        CHECK(basalt::core::diag_reads_fn().load() != nullptr, "the stall report does not know the reader");
+        const auto beats = [] { return basalt::core::progress().beats.load(); };
+        const uint64_t idle = beats();
+        rd.set_keepalive(1.0, 60.0);
+        for (int i = 0; i < 5000 && rd.snapshot().keepalive_reads == 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(rd.snapshot().keepalive_reads > 0, "no keep-alive read went out");
+        CHECK(beats() == idle, "a keep-alive read beat the watchdog");
+        rd.set_keepalive(0, 0);
+        rd.set_injected_delay_us(60e6);   // held until the delay is taken back below
+        std::vector<uint32_t> rows(40);
+        for (size_t i = 0; i < rows.size(); ++i) rows[i] = 1000u * (uint32_t) i;   // a page or two of its own each
+        std::vector<uint8_t> out(rows.size() * rb);
+        const auto t = rd.issue(rows.data(), rows.size(), out.data());
+        std::string line;
+        const auto line_has = [&](const std::string& want) {   // the worker may hold the lock at a look, or not be there yet
+            for (int i = 0; i < 5000 && line.find(want) == std::string::npos; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                line = rd.stall_line();
+            }
+            return line.find(want) != std::string::npos;
+        };
+        CHECK(line_has(" 16 out (0 being submitted), 0 finished\n"), "held reads: %s", line.c_str());
+        CHECK(line.find(" 0 queued") == std::string::npos, "the reads past the window are not queued: %s", line.c_str());
+        CHECK(beats() == idle, "a read that has not landed beat the watchdog");
+        rd.set_injected_delay_us(0);
+        CHECK(rd.collect(t, err), "collect: %s", err.c_str());
+        const uint64_t reads = rd.snapshot().reads;
+        CHECK(beats() - idle == reads, "%llu beats for %llu reads", (unsigned long long) (beats() - idle),
+              (unsigned long long) reads);
+        CHECK(line_has(" 0 queued, 0 out (0 being submitted), " + std::to_string(reads) + " finished, the last "),
+              "finished reads: %s", line.c_str());
+        rows_match(rows, out.data(), rb, "held reads");
+    }
+
     // Closing with tickets in flight (reads held back, nobody collecting) returns, and the reader opens again.
     {
         ng::PleReader rd;
@@ -255,6 +297,26 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
         rows_match(rows, out.data(), rb, "after reopen");
     }
     std::filesystem::remove(path);
+    // A real short completion may have c.ok=true; a missing requested row is not progress.
+    {
+        const auto short_path = dir / ("short_" + std::to_string(rb) + ".bin");
+        CHECK(make_table(short_path, 80, rb), "make truncated-read fixture");
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(short_path.string(), kHeader, 80, 4, 0, err, rb), "short fixture open: %s", err.c_str());
+        std::filesystem::resize_file(short_path, 4608);
+        const uint32_t row = (5000 - (uint32_t)kHeader + rb - 1) / rb;
+        std::vector<uint8_t> out(rb);
+        const auto beats = basalt::core::progress().beats.load();
+        const auto t = rd.issue(&row, 1, out.data());
+        CHECK(!rd.collect(t, err) && err.find("short read inside the table") != std::string::npos,
+              "short read not rejected: %s", err.c_str());
+        CHECK(basalt::core::progress().beats.load() == beats, "short read falsely beat watchdog");
+        CHECK(rd.stall_line().find("0 finished") != std::string::npos, "short read falsely counted as finished");
+        rd.close();
+        CHECK(rd.stall_line().empty(), "closed reader exposed stale completion state");
+    }
+
     std::printf("ple_reader concurrency (row_bytes=%u): %llu tickets, %s\n", rb, (unsigned long long) total,
                 g_fail ? "FAILED" : "OK");
     return g_fail ? 1 : 0;
