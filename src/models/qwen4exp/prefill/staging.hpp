@@ -28,6 +28,7 @@
 #include <optional>
 #include "stager_wait_profile.hpp"
 #include "stager_preadv.hpp"
+#include "stager_ready_wait.hpp"
 
 namespace basalt::prefill {
 using namespace detail;
@@ -72,11 +73,15 @@ struct Stager {
     std::vector<std::thread> threads;
     int device = -1;
     StagerWaitProfile wait_profile;
+    bool ready_wait = false;
+    mutable std::mutex ready_mu;
+    mutable std::condition_variable ready_cv;
     int coalesce = 1;
     std::shared_ptr<const std::vector<uint8_t>> group_len; // immutable generation snapshot; published under mu
 
     bool init(size_t blob_bytes, int nthreads, bool blocking_sync = false) {
         wait_profile.enabled = basalt::core::exp_flag("stager_wait_profile", 0) == 1.0;
+        ready_wait = basalt::core::exp_flag("stager_ready_wait", 0) == 1.0;
         coalesce = resolve_stager_coalesce(basalt::core::exp_flag("stager_coalesce", 1));
         wait_profile.coalesce_enabled = coalesce == 2;
         max_io_threads = resolve_stager_io_threads(
@@ -160,6 +165,7 @@ struct Stager {
         cudaError_t expected = cudaSuccess;
         failure.compare_exchange_strong(expected, error, std::memory_order_acq_rel);
         abort.store(true, std::memory_order_release);
+        if (ready_wait) ready_cv.notify_all();
         return first_error();
     }
 
@@ -205,7 +211,8 @@ struct Stager {
     void publish_ready_job(int j) {
         if (!abort.load(std::memory_order_acquire)) {
             if (wait_profile.enabled) ready_published_ns[(size_t) j].store(StagerWaitProfile::wall_now(), std::memory_order_relaxed);
-            ready[(size_t) j].store(1, std::memory_order_release);
+            if (ready_wait) stager_ready_publish(ready[(size_t) j], ready_mu, ready_cv, true);
+            else ready[(size_t) j].store(1, std::memory_order_release);
             core::progress_beat();
         }
     }
@@ -383,7 +390,8 @@ struct Stager {
                 }
                 if (!abort.load(std::memory_order_acquire)) {
                     if (wait_profile.enabled) ready_published_ns[(size_t) j].store(StagerWaitProfile::wall_now(), std::memory_order_relaxed);
-                    ready[(size_t) j].store(1, std::memory_order_release);
+                    if (ready_wait) stager_ready_publish(ready[(size_t) j], ready_mu, ready_cv, true);
+                    else ready[(size_t) j].store(1, std::memory_order_release);
                     core::progress_beat();   // an expert's blob is on its way: the drive is behind us, not stopped
                 }
                 active.fetch_sub(1, std::memory_order_acq_rel);
@@ -478,6 +486,7 @@ struct Stager {
     /// Job j's bytes, in a pinned buffer (waits for the copy), or the first event error.
     cudaError_t wait(int j, const uint8_t*& out, const std::atomic<bool>* stop = nullptr) const {
         out = nullptr;
+        if (!ready_wait) {
         if (!wait_profile.enabled) {
             for (;;) {
                 if (const cudaError_t e = status(stop); e != cudaSuccess) return e;
@@ -500,6 +509,21 @@ struct Stager {
             if (!scope) scope.emplace(wait_profile, StagerWaitKind::Ready);
             std::this_thread::yield();
         }
+        }
+        if (const cudaError_t e = status(stop); e != cudaSuccess) return e;
+        if (ready[(size_t) j].load(std::memory_order_acquire) == 1) {
+            if (const cudaError_t e = status(stop); e != cudaSuccess) return e;
+            out = buf[j % kRing];
+            return cudaSuccess;
+        }
+        std::optional<StagerWaitScope> scope;
+        if (wait_profile.enabled) scope.emplace(wait_profile, StagerWaitKind::Ready);
+        const int rc = stager_ready_wait(ready[(size_t) j], ready_mu, ready_cv, true,
+                                         [&] { return (int) status(stop); });
+        if (rc != 0) return (cudaError_t) rc;
+        if (const cudaError_t e = status(stop); e != cudaSuccess) return e;
+        out = buf[j % kRing];
+        return cudaSuccess;
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
     cudaError_t issued_one(int j, cudaStream_t copy) {
@@ -521,6 +545,7 @@ struct Stager {
         // Close the claim generation with an acquiring RMW: a successful earlier claim's active++ precedes our wait.
         head.exchange((uint64_t) gen << 32, std::memory_order_acq_rel);   // n = 0: nothing more to claim
         abort.store(true, std::memory_order_release);
+        if (ready_wait) ready_cv.notify_all();
         if (wait_profile.enabled) {
             if (active.load(std::memory_order_acquire) != 0) {
                 StagerWaitScope scope(wait_profile, StagerWaitKind::Finish);
