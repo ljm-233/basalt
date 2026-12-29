@@ -31,7 +31,7 @@ int test_decode_parity(const std::string& dir, int fmt) {
     k::QsaShapes s = k::qsa_real_shapes();
     s.n_head = q4::active_shape().heads;
     const int64_t N = 28000, n_blocks = (N + 3) / 4, n_slots = 4608, ring_blocks = 512;
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), NQ = 8;
+    const int64_t cap = k::qsa_selection_capacity(s), NQ = 8;
     const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
     std::mt19937 rng(42);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -178,7 +178,7 @@ int test_verify_window_and_stage(const std::string& dir, int fmt) {
     k::QsaShapes s = k::qsa_real_shapes();
     s.n_head = q4::active_shape().heads;
     const int64_t n_blocks = 8192, n_slots = 4608, ring_blocks = 256;
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), NQ = 8;
+    const int64_t cap = k::qsa_selection_capacity(s), NQ = 8;
     const int64_t NH = s.n_head, D = s.head_dim;
 
     Pools ref, slots, unpack_chk, host_ring;
@@ -340,7 +340,7 @@ int test_stage_selected(const std::string& dir, int fmt) {
     k::wait_abort_clear();
     const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t n_blocks = 4099, past_blocks = 4001, n_slots = 1024, ring_blocks = 64, staging = 1024, rows = 24;
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t cap = k::qsa_selection_capacity(s);
     const size_t elems = (size_t) s.n_head_kv * (size_t) s.page_size * (size_t) s.head_dim;
     const size_t code = fmt == k::kKvQ4 ? elems / 32 * 18 : fmt == k::kKvInt8 ? elems : elems * 2;   // bytes of one block's K (or V) plane
     const size_t scale = fmt == k::kKvInt8 ? elems / k::KV_Q8_GROUP * 2 : 0;
@@ -599,7 +599,7 @@ int test_failed_read_aborts(const std::string& dir, int fmt) {
     k::wait_abort_clear();
     const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t n_blocks = 2048, n_slots = 1024, ring_blocks = 64;
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t cap = k::qsa_selection_capacity(s);
 
     Pools stage, slots, host_ring;
     stage.alloc(4, s, false, 0, fmt);
@@ -689,7 +689,7 @@ int test_failed_mixed_ring_and_disk_reuse(const std::string& dir, int fmt) {
     k::wait_abort_clear();
     const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t n_blocks = 256, disk_blocks = 128, ring_blocks = 256, n_slots = 1024, staging_blocks = 1024;
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t cap = k::qsa_selection_capacity(s);
     const int64_t half_bytes = (int64_t) k::kv_disk_plane_bytes(s, fmt);
     const int64_t half_scales = fmt == k::kKvInt8 ? s.n_head_kv * s.page_size * (s.head_dim / 64) : 0;
 
@@ -889,7 +889,7 @@ int test_nvfp4_records(const std::string& dir) {
     q4::active_shape_index_ref() = q4::kA3bShape;
     k::QsaShapes s = k::qsa_real_shapes();
     s.n_head = 16;
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t cap = k::qsa_selection_capacity(s);
     k::KvDiskBacking disk;
     std::string err;
     int bad = 0;
