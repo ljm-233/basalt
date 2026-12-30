@@ -88,7 +88,8 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
         size_t staged = 0;
         // staged this far ahead, a slot is copied into again only after the group that read it
         const size_t lookahead = STAGE - MMQ_GROUP - 1;
-        bool ready_ahead = core::exp_flag("mmq_ready_lookahead") == 1 && in_place && !mx8_l &&
+        static const bool ready_ahead_requested = core::exp_flag("mmq_ready_lookahead") == 1;
+        bool ready_ahead = ready_ahead_requested && in_place && !mx8_l &&
             mmq_gt == GGML_TYPE_IQ3_XXS && mmq_ut == GGML_TYPE_IQ3_XXS && mmq_dt == GGML_TYPE_IQ4_NL &&
             !chunk.expert_steps && !m.tp_sync && !ppc && !m.ring_peer && !m.remote_res && order_peer.empty() &&
             !rows_cpu && !n_cpu && !cpu_fut.valid() && rows_local == T * K && first_stage && LB == 0 &&
@@ -112,8 +113,13 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                     ++jobs;
                 }
             }
-            ready_ahead = ready_ahead && ready_gen == st.gen && jobs > 0 && jobs == st.jobs.size() &&
+            ready_ahead = ready_ahead && st.ready && ready_gen == st.gen && jobs > 0 && jobs == st.jobs.size() &&
                 jobs == ((head >> 16) & 0xffffu) && st.issued.load(std::memory_order_acquire) == 0;
+            if (ready_ahead) {
+                static std::atomic<bool> announced{false};
+                if (!announced.exchange(true, std::memory_order_relaxed))
+                    basalt::log::info("basalt prefill", "MMQ ready lookahead: active on eligible native in-place path");
+            }
         }
         for (size_t j = 0; j < order.size(); ++j) {
             while (staged < order.size() && staged <= j + lookahead) {
