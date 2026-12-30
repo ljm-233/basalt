@@ -259,7 +259,7 @@ void Verifier::collect_profile() {
         for (int i = 1; i <= 24; ++i) {
             const unsigned long long x = at(l, i);
             if (x == 0 || x < prev) continue;
-            prof_sum_[kind][i] += (double) (x - prev);
+            prof_sum_[kind][i] += gap(x, prev);
             prev = x;
         }
         if (l + 1 < L) prof_sum_[kind][25] += gap(at(l + 1, 0), at(l, 24));
