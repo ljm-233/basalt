@@ -13,6 +13,10 @@
 
 namespace basalt::prefill::detail {
 
+inline bool stage_covers(int64_t end, int64_t pos, int64_t count) {
+    return end == 0 || (pos >= 0 && pos <= end && count >= 0 && count <= end - pos);
+}
+
 // Either cudaMalloc (owned, freed with the object) or a bump allocation from a borrowed region; with no base and
 // no region it only counts, which is how `bytes_needed` sizes the region.
 struct Alloc {
