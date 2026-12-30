@@ -346,10 +346,12 @@ void Runtime::shed_if_low() {
         park_shed_drop_.reset();
         return;
     }
-    const uint64_t drop = basalt::platform::ram_guard_drops();
+    uint64_t drop = basalt::platform::ram_guard_drops();
     if (shed_park_pool()) {
-        park_shed_drop_ = drop;
         basalt::platform::ram_guard_refresh();
+        // A new pressure epoch may have been judged during the resource return.
+        drop = basalt::platform::ram_guard_drops();
+        park_shed_drop_ = drop;
         if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok && !basalt::platform::ram_guard_commit_low()) {
             park_shed_drop_.reset();
             return;
@@ -358,7 +360,8 @@ void Runtime::shed_if_low() {
     if (park_shed_drop_ == drop) {
         basalt::core::Admission room;
         (void) capture_admit(0, untiered_park_floor(), &room);
-        if (room.available >= std::max(room.guard_floor, room.floor)) return;
+        if (!basalt::platform::ram_guard_commit_low() &&
+            room.available >= std::max(room.guard_floor, room.floor)) return;
     }
     if (drop == shed_drop) return;
     shed_drop = drop;

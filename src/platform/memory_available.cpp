@@ -605,6 +605,11 @@ void guard_judge(const HostMemory& hm, bool have_hm, uint64_t fallback_avail = 0
     if (!known) return;
     const uint64_t hard = ram_hard_floor(floor);
     const bool below = known && floor > 0 && avail < floor;
+    // A positive fallback is only host telemetry; it cannot release a previously binding
+    // cgroup, commit, or other pressured judgement. It can still escalate host pressure.
+    const bool partial_protected = !have_hm &&
+        (g.judged != RamLevel::Ok || g.cgroup || g.commit || g.commit_low.load());
+    if (partial_protected && !below) return;
     // the stall reading only matters below the floor
     const MemoryStalls stalls = below ? memory_stalls() : MemoryStalls{};
     const uint64_t below_ms = g.below.update(
@@ -614,8 +619,9 @@ void guard_judge(const HostMemory& hm, bool have_hm, uint64_t fallback_avail = 0
                                ? RamLevel::Critical
                                : ram_level(avail, floor, hard, stalls, below_ms);
     const RamLevel was = g.judged;
-    // A low commit charge sheds what the engine can spare and refuses new parks; it says nothing about the RAM.
-    const bool commit_low = have_hm && hm.commit_available < configured;
+    if (partial_protected && level <= was) return;
+    // Only complete telemetry may clear a known low commit charge.
+    const bool commit_low = have_hm ? hm.commit_available < configured : g.commit_low.load();
     const bool commit_drop = commit_low && !g.commit_low.load();
     {
         std::lock_guard<std::mutex> lock(g.guard_mu);
