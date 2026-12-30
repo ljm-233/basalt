@@ -1,6 +1,7 @@
 // src/program/serve/request.cpp - ordered execution of one request.
 #include "err_line.hpp"
 #include "request.hpp"
+#include "basalt/models/qwen4exp/phase_shadow_trace.hpp"
 
 namespace basalt::program::serve {
 
@@ -31,6 +32,7 @@ void Request::return_incoming() {
 
 Flow Request::execute() {
     if (basalt::core::diagnostics().decode_timing) first_token_timing.emplace(Clock::now());
+    basalt::core::phase_shadow::RequestScope shadow_req(basalt::core::phase_shadow::enabled());
     struct Scope {   // what tells the idle conversations' parking where this request works, until it ends
         Runtime& r;
         ~Scope() { r.solo_out = nullptr; r.solo_busy = false; r.park_keep = -1; }
@@ -49,6 +51,8 @@ Flow Request::execute() {
             runtime_.admit_slot = -1;
             if (!leave_in_slot()) {
                 emit_err("%s", runtime_.err.c_str());
+                shadow_req.finish((int) Flow::error, cancelled ? 1 : 0, ram_out ? 1 : 0, (uint64_t) windows,
+                                  (uint64_t) produced_n, finish);
                 return Flow::error;
             }
             runtime_.release_unheld_slots();   // what the request's slot no longer keeps goes back to the KV pool
@@ -56,6 +60,8 @@ Flow Request::execute() {
         } else if (flow == Flow::error) {
             std::fflush(stdout);
         }
+        shadow_req.finish((int) flow, cancelled ? 1 : 0, ram_out ? 1 : 0, (uint64_t) windows,
+                          (uint64_t) produced_n, finish);
         return flow;
     };
     if (const Flow flow = parse(); flow != Flow::proceed) return finish_request(flow);
