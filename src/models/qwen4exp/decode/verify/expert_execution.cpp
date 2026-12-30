@@ -19,19 +19,26 @@ bool Verifier::dm_begin(std::string& err, DecodeGaps* gm) {
     if (!dm_sync(err)) return false;
     decode_events().stamp(4);
     if (gm) gm->mark(13);
-    *(volatile uint32_t*) (dm_->h_w + 0) = 0;
-    *(volatile uint32_t*) (dm_->h_w + 16) = 0;
-    *(volatile uint32_t*) (dm_->h_w + 32) = 0;
-    *(volatile uint32_t*) (dm_->h_w + 48) = 0;
-    *(volatile uint32_t*) (dm_->h_w + 52) = 0;
-    *(volatile uint32_t*) (dm_->h_w + 60) = 0;
-    if (dm_->tag && dm_->tag_dirty) {   // a released window left rows written: back to unwritten
-        for (size_t i = 0; i < dm_->rows_words; ++i)
-            ((volatile uint32_t*) dm_->h_rows)[i] = basalt::kernels::dec_moe_tag_word();
+    {
+        WindowAdmission::Ticket t;
+        if (!begin_flag_write(t)) {
+            err = "verify: window admission retired before the device-plan flags";
+            return false;
+        }
+        *(volatile uint32_t*) (dm_->h_w + 0) = 0;
+        *(volatile uint32_t*) (dm_->h_w + 16) = 0;
+        *(volatile uint32_t*) (dm_->h_w + 32) = 0;
+        *(volatile uint32_t*) (dm_->h_w + 48) = 0;
+        *(volatile uint32_t*) (dm_->h_w + 52) = 0;
+        *(volatile uint32_t*) (dm_->h_w + 60) = 0;
+        if (dm_->tag && dm_->tag_dirty) {   // a released window left rows written: back to unwritten
+            for (size_t i = 0; i < dm_->rows_words; ++i)
+                ((volatile uint32_t*) dm_->h_rows)[i] = basalt::kernels::dec_moe_tag_word();
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            dm_->tag_dirty = false;
+        }
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        dm_->tag_dirty = false;
     }
-    std::atomic_thread_fence(std::memory_order_seq_cst);
     if (dm_->pdev >= 0) {
         const OnDevice on(dm_->pdev);
         basalt::kernels::DmPeerArgs pa;

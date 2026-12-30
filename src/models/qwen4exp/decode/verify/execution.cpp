@@ -50,6 +50,8 @@ struct Verifier::PleAsync {
     size_t n_tokens = 0;
     float* out = nullptr;
     volatile uint32_t* flag8 = nullptr;
+    WindowAdmission* admission = nullptr;
+    WindowAdmission::Generation admission_gen = 0;
     bool ok = true;
     double elapsed_ms = 0.0;
     std::string err;
@@ -66,6 +68,8 @@ struct Verifier::PleAsync {
                 const size_t nt = n_tokens;
                 float* dst = out;
                 volatile uint32_t* f8 = flag8;
+                WindowAdmission* adm = admission;
+                const WindowAdmission::Generation adm_gen = admission_gen;
                 lk.unlock();
                 const Clock::time_point tp = Clock::now();
                 std::string e;
@@ -73,7 +77,14 @@ struct Verifier::PleAsync {
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 basalt::platform::store_fence();
                 // Always raise flag8 so ple_s_ never hangs; on failure run_end sees ok==false and discards window.
-                *f8 = 1;
+                // With admission, the late PLE write needs a fresh short FlagWrite ticket for its original generation;
+                // if retirement won, leave the terminal flag untouched but still clear busy and notify the waiter.
+                if (adm != nullptr) {
+                    auto t = adm->acquire(adm_gen, WindowAdmission::Kind::FlagWrite);
+                    if (t) *f8 = 1;
+                } else {
+                    *f8 = 1;
+                }
                 const double ms = ms_since(tp);
                 lk.lock();
                 ok = res;
@@ -100,6 +111,8 @@ void Verifier::ple_async_start(basalt::kernels::PleTable* table, const uint32_t*
         ple_async_->n_tokens = T;
         ple_async_->out = h_ple_;
         ple_async_->flag8 = (volatile uint32_t*) (h_flag_ + 8);
+        ple_async_->admission = admission_opt_ ? &admission_ : nullptr;
+        ple_async_->admission_gen = admission_opt_ ? admission_gen_.load(std::memory_order_acquire) : 0;
         ple_async_->ok = true;
         ple_async_->err.clear();
         ple_async_->elapsed_ms = 0.0;
@@ -126,8 +139,13 @@ void Verifier::ple_async_stop() {
     delete ple_async_; ple_async_ = nullptr;
 }
 
-void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
+bool Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
     using namespace basalt::kernels;
+    WindowAdmission::Ticket ticket;
+    if (!begin_flag_write(ticket)) {
+        err = "verify: window admission retired before staging inputs";
+        return false;
+    }
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
@@ -154,6 +172,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     last_pos0_ = pos0;
     for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
     staged_ = true;
+    return true;
 }
 
 // One window through every stage: all of them launch first (a later stage's graph waits on the hand-off flag its
@@ -198,7 +217,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     bool one_card = false;
     for (Verifier* v = this; v != nullptr; v = v->next_) {
-        if (v->lb_ > 0 && v->h_flag_ != nullptr) *(volatile uint32_t*) (v->h_flag_ + 12) = 0;
+        if (v->lb_ > 0 && v->h_flag_ != nullptr) {
+            WindowAdmission::Ticket t;
+            if (!v->begin_flag_write(t)) { err = "verify: window admission retired before the hand-off reset"; return false; }
+            *(volatile uint32_t*) (v->h_flag_ + 12) = 0;
+        }
         one_card = one_card || (v->next_ != nullptr && v->next_->device_ == device_);
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -240,17 +263,33 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     // diag() treats the "verify window" prefix as current ring state. Until
     // stage_inputs has run, the ring can still describe the preceding window.
     progress_at("preparing verify inputs at position", pos0);
+    if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
     if (!commit_flush(err)) return false;
     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
     const OnDevice on_device(device_);
     last_batch_ = false;
     if (T < 1 || (T > solo_max_t(*ss_) && (T != series_rows_ || ss_->adapter >= 0))) { err = "verify: window size out of range"; return false; }
-    if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
     if (ss_ != nullptr && ss_->kv_disk != nullptr && ss_->kv_disk->has_error()) {
         err = "verify: kv_disk failed (" + ss_->kv_disk->last_error() + "); the window is discarded; restart the engine";
         return false;
     }
     if (wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
+    if (admission_opt_) {
+        if (!admission_eligible()) { err = "verify: window admission requires the isolated solo path"; return false; }
+        const uint64_t previous = admission_gen_.load(std::memory_order_acquire);
+        if (previous != 0) {
+            if (!admission_.close(previous)) {
+                err = "verify: the previous window admission still has active work";
+                return false;
+            }
+            admission_gen_.store(0, std::memory_order_release);
+        }
+        const auto opened = admission_.open();
+        if (!opened) { err = "verify: the window admission is closed"; return false; }
+        admission_gen_.store(*opened, std::memory_order_release);
+    }
+    WindowAdmission::Ticket run_ticket;
+    if (!begin_submission(run_ticket)) { err = "verify: window retired before launch"; return false; }
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
@@ -269,13 +308,15 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     gm.mark(11);
     const Clock::time_point t0 = Clock::now();
     decode_events().record(DecodeEvents::kRunEntry, cs_, 1);
-    if (!staged_) stage_inputs(T, tokens, pos0);
+    if (!staged_ && !stage_inputs(T, tokens, pos0, err)) return false;
     staged_ = false;
     progress_at("verify window: staging work at position", pos0);
     const bool ple_on = ss.ple.ready() && ple_stage();
     static const bool ple_check = basalt::core::exp_flag("ple_dev", 0) == 2;   // both gathers, compared at the end
     const bool do_ple = ple_on && tp_rank_ != 1 && (ple_dev_ == nullptr || ple_check);   // the host's gather
     if (ple_on && ple_dev_ != nullptr) {
+        WindowAdmission::Ticket t;
+        if (!begin_flag_write(t)) { err = "verify: window admission retired before the PLE predecessor write"; return false; }
         h_pprev_[0] = ss.ple_prev[0];
         h_pprev_[1] = ss.ple_prev[1];
     }
@@ -305,7 +346,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     DecodeEvents& dev = decode_events();
     dev.stamp(5);
     if (next_ == nullptr && dev.on) { dev.next_window(); dev.record(DecodeEvents::kVerifyPre, cs_); }
-    if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    if (ar_on() && h_plan_err_ != nullptr) {
+        WindowAdmission::Ticket t;
+        if (!begin_flag_write(t)) { err = "verify: window admission retired before plan reset"; return false; }
+        *(volatile uint32_t*) h_plan_err_ = 0;
+    }
     // an async commit still running: the window's first node waits for it once the commit's begin kernel has run (the
     // device then knows the epoch); if that does not happen within moments, the window follows the commit on the device
     // A host-planned window has no lazy node. A small graph also cannot claim the remaining
@@ -318,7 +363,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         cudaStreamWaitEvent(cs_, wait_ev_, 0);
         wait_ev_ = nullptr;
     }
-    *(volatile int32_t*) h_head_from_ = head_sampling_ ? std::clamp(head_from_, 0, T) : T;
+    {
+        WindowAdmission::Ticket t;
+        if (!begin_flag_write(t)) { err = "verify: window admission retired before head write"; return false; }
+        *(volatile int32_t*) h_head_from_ = head_sampling_ ? std::clamp(head_from_, 0, T) : T;
+    }
     head_from_ = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     // Match the recorded head. A wide series scores the whole vocabulary here, so it must
@@ -368,8 +417,8 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 std::memcpy(tp_peer_->h_ple_, h_ple_, (size_t) T * (size_t) g.n_embd * sizeof(float));
             ms_host += ms_since(tp);
         }
-        ar_handoff();
-        if (tp_peer_ != nullptr) tp_peer_->ar_handoff();
+        if (!ar_handoff()) { err = "verify: window admission retired before the hand-off"; return false; }
+        if (tp_peer_ != nullptr) (void) tp_peer_->ar_handoff();
     }
     // a sampled or penalized request's head sampling is queued behind the window once the host has served its rings
     // (run_end), not here: the window waits for this thread at its first ring, and a launch can block in the driver
@@ -383,8 +432,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     // the sampled rows' kept lists; the wide path keeps none
     top_valid_ = head_sampling_ && sampled && le_ >= g.n_layers &&
                  sampler_list_len(sampling_.top_k, (int) n_vocab_) <= kSamplerNarrowMax;
-    if (probe)
+    if (probe) {
+        WindowAdmission::Ticket t;
+        if (!begin_flag_write(t)) { err = "verify: window admission retired before the probe write"; return false; }
         for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
+    }
     if (tp_sync_ == nullptr) (void) cudaStreamQuery(cs_);
     if (taps_hook_) {
         const std::function<void()> f = std::move(taps_hook_);
@@ -413,7 +465,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 }
                 ms_host += ms_since(tp);
             }
-            ar_handoff();
+            if (!ar_handoff()) { err = "verify: window admission retired before the hand-off"; return false; }
         }
     } else {
     // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
@@ -507,6 +559,8 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             sink_.start[0] = 0;
             sink_.start2[0] = 0;
             std::atomic_thread_fence(std::memory_order_seq_cst);
+            WindowAdmission::Ticket t;
+            if (!begin_flag_write(t)) { err = "verify: window admission retired while publishing the plan"; return -1; }
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag(h_flagB_, want);
         }
@@ -525,7 +579,11 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             basalt::platform::store_fence();
             ms_host += ms_since(tp);
         }
-        *flag = want;
+        {
+            WindowAdmission::Ticket t;
+            if (!begin_flag_write(t)) { err = "verify: window admission retired while serving the ring"; return -1; }
+            *flag = want;
+        }
         if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
@@ -559,29 +617,42 @@ bool Verifier::window_intact(std::string& err) {
         return false;
     }
     const unsigned long long code = basalt::kernels::wait_abort_code();
-    if (code == 0) return true;
+    if (code == 0) {
+        if (!released_.load(std::memory_order_acquire)) return true;
+        err = "verify: the window was released; the window is discarded; restart the engine";
+        return false;
+    }
     err = "verify: a device wait timed out (" + basalt::kernels::wait_abort_text(code) + "); the window is discarded; restart the engine";
     return false;
 }
 
 // The zero-doorbell graph plans every layer on the device and never rings h_seq_: the host raises the hand-off once,
 // after the window's PLE rows are in h_ple_, and then only waits for the window's end.
-void Verifier::ar_handoff() {
+bool Verifier::ar_handoff() {
+    WindowAdmission::Ticket t;
+    if (!begin_flag_write(t)) return false;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     basalt::platform::store_fence();
     *(volatile uint32_t*) h_flag_ = 1;
     *(volatile uint32_t*) (h_flag_ + 8) = 1;
+    return true;
 }
 
 bool Verifier::ar_plan_intact(std::string& err) {
     if (!ar_on() || ar_forced_ || h_plan_err_ == nullptr || *(volatile uint32_t*) h_plan_err_ == 0) return true;
-    *(volatile uint32_t*) h_plan_err_ = 0;   // the table changed under the window
+    {
+        WindowAdmission::Ticket t;
+        if (!begin_flag_write(t)) { err = "verify: window admission retired before clearing the plan error"; return false; }
+        *(volatile uint32_t*) h_plan_err_ = 0;   // the table changed under the window
+    }
     err = "verify: the zero-doorbell plan met an expert that is not in VRAM (the residency table changed during the window)";
     return false;
 }
 
 // The window's end: the GPU's finish, the profile, and on the last stage the head's picks.
 bool Verifier::run_end(int32_t* out, std::string& err) {
+    WindowAdmission::Ticket end_ticket;
+    if (!begin_submission(end_ticket)) { err = "verify: window retired before finish"; return false; }
     using namespace basalt::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
@@ -713,13 +784,23 @@ void Verifier::raise_flag(uint32_t* flag, uint32_t value) {
 // The PCIe groups are planned: raise flag B for the layer (the graph waits for it before staging them).
 void Verifier::raise_flag_b(void* ctx) {
     Verifier* v = (Verifier*) ctx;
+    WindowAdmission::Ticket t;
+    if (!v->begin_flag_write(t)) return;
     raise_flag(v->h_flagB_, v->cur_layer_ + 1);
 }
 
 void Verifier::publish_plan(void* ctx) {
     Verifier* v = (Verifier*) ctx;
+    WindowAdmission::Ticket t;
+    if (!v->begin_flag_write(t)) return;
     basalt::platform::store_fence();
     *(volatile uint32_t*) v->h_flagA_ = v->cur_layer_ + 1;
+}
+
+bool Verifier::admission_eligible() const noexcept {
+    if (next_ != nullptr || tp_peer_ != nullptr || tp_sync_ != nullptr) return false;
+    if (dm_ != nullptr && (dm_->pdev >= 0 || !dm_->xp.empty())) return false;
+    return true;
 }
 
 }  // namespace basalt::core

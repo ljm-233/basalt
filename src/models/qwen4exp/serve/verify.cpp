@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/verify.cpp - verify operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/adapters.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
@@ -222,6 +223,18 @@ int Engine::init_verify() {
         (dm_on && !dmtp.bind(&native_head, n_vocab, err))) {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;
+    }
+    {
+        const bool admission_opt = basalt::core::exp_flag("window_admission", 0) == 1;
+        if (admission_opt && !(n_stages == 1 && !tp.active && !peer.valid() && xpeers.empty() &&
+                               o.gpus.mode == GpuMode::One && o.batch <= 1 && o.max_running == 1 &&
+                               no_spec && o.spec == 1)) {
+            basalt::log::error("basalt serve", "window admission requires one card, one running conversation and no speculation");
+            return 2;
+        }
+        ver.set_window_admission(admission_opt);
+        if (admission_opt)
+            basalt::log::info("basalt serve", "window admission: experimental host guard on (single card, solo, spec0)");
     }
     if (tp.active) {
         if (tp.link == basalt::kernels::TpLink::Host) {   // rank 1's rows go through mapped host rows

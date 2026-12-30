@@ -32,6 +32,7 @@
 #include "basalt/models/qwen4exp/decode/slot_draws.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/verify_types.hpp"
+#include "basalt/models/qwen4exp/decode/window_admission.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
@@ -103,6 +104,11 @@ public:
     /// the engine (a timed-out window, the serve watchdog): the window then ran on whatever the flags guarded, so this
     /// verifier refuses every later window.  True when the streams finished.
     bool release_gpu_waits(int timeout_ms);
+    /// External watchdog retirement: close admission, wait short writers, publish terminal words once,
+    /// then wait admitted submissions and query streams. Internal release_gpu_waits never waits on itself.
+    bool retire_window(int timeout_ms);
+    /// Opt-in host admission for the solo single-card experiment; default off.
+    void set_window_admission(bool on) noexcept { admission_opt_ = on; }
 
     /// `max_t` <= kVerifyMaxT (a batch window's rows; a solo window and a segment hold at most kVerifySegMaxT).  `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
@@ -445,7 +451,7 @@ private:
     bool head_exact_again() const;
     bool window_intact(std::string& err);   // after a window's sync: false on kv_disk error or device wait timeout
     friend struct VerifierDiskTestAccess;
-    void ar_handoff();                      // the zero-doorbell window's one hand-off (its rows are staged)
+    bool ar_handoff();                      // the zero-doorbell window's one hand-off (its rows are staged)
     bool ar_plan_intact(std::string& err);  // after a zero-doorbell window: false when its plan met an expert out of VRAM
     /// One step of the host's service of the window's rings: 1 = every ring served, 0 = the GPU has not reached the next
     /// one, -1 = an error.
@@ -586,6 +592,10 @@ private:
     size_t lp_cap_ = 0;                  ///< its rows
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     std::atomic<bool> released_{false};   // release_gpu_waits ran (maybe on the watchdog thread): no more windows
+    WindowAdmission admission_;
+    bool admission_opt_ = false;
+    std::atomic<uint64_t> admission_gen_{0};
+    uint64_t commit_deferred_gen_ = 0;
     bool all_resident_ = false;           ///< 100% of experts in [lb_, le_) resident in VRAM: zero-doorbell graph
     /// The zero-doorbell graph plans from the device residency table alone, so it is right only while every expert of
     /// the stage is in VRAM.  A prompt loan, a VRAM shrink or an adaptive swap marks some -1: the windows then run the
@@ -609,7 +619,25 @@ private:
     Verifier* next_ = nullptr;
     void* next_user_ = nullptr;
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
-    void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
+    bool stage_inputs(int T, const int32_t* tokens, int64_t pos0, std::string& err);
+    bool admission_active() const noexcept { return admission_opt_ && admission_gen_.load(std::memory_order_acquire) != 0; }
+    bool admission_eligible() const noexcept;
+    bool begin_flag_write(WindowAdmission::Ticket& t) noexcept {
+        if (!admission_opt_) return true;
+        const uint64_t gen = admission_gen_.load(std::memory_order_acquire);
+        if (gen == 0) return false;
+        t = admission_.acquire(gen, WindowAdmission::Kind::FlagWrite);
+        return static_cast<bool>(t);
+    }
+    bool begin_submission(WindowAdmission::Ticket& t) noexcept {
+        if (!admission_opt_) return true;
+        const uint64_t gen = admission_gen_.load(std::memory_order_acquire);
+        if (gen == 0) return false;
+        t = admission_.acquire(gen, WindowAdmission::Kind::Submission);
+        return static_cast<bool>(t);
+    }
+    void publish_terminal_words() noexcept;
+    bool query_retired_streams(int timeout_ms);
     bool staged_ = false;
     bool capture_commit(int T, std::string& err);
     bool capture_commit_bucket(int b, std::string& err);
