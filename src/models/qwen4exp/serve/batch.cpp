@@ -133,7 +133,10 @@ bool Engine::round_begin(int running, std::string& e) {
             }
         }
         std::string perr;
-        if (ok && acted && !ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
+        if (ok && acted && !ver.dm_presync(perr)) {
+            adapt_ok(false, "post-round residency presync");
+            basalt::log::warn("basalt serve", "%s", perr.c_str());
+        }
         if (!ok) { e = "an adaptive refill failed"; return false; }
         ba_ms += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
         if (ba_win % 2000 == 0 && ba_win > 0) {   // the swap rate and the hit rate over the last 2000 windows

@@ -564,7 +564,9 @@ private:
                     std::vector<Swap>& swaps);
     void rank_ahead();
     bool adapt();
-    void xq_settle();
+    bool strict_disk_adapt() const { return ss.disk_pooled != nullptr && o.adapt_every > 0; }
+    bool adapt_ok(bool ok, const char* what) const;
+    bool xq_settle();
     bool xq_round();
     bool xq_advance(bool wait);
     bool xq_drain();

@@ -112,13 +112,33 @@ Result Engine::ensure_disk_pooled(int b, int64_t end_pos) {
     if (b != 0 || end_pos < 0 || end_pos > ss.max_cells || !ss.kv_disk || !a->usable())
         return {Status::Error, "disk pooled VMM: invalid backing or write span"};
     if (a->cells() >= end_pos) return {};
-    const basalt::core::OnDevice on0(home_dev());
+    const int dev = home_dev();
+    const basalt::core::OnDevice on0(dev);
+    if (dev < 0 || !on0.ok()) return {Status::Error, "disk pooled VMM: cannot select owning device"};
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty())
             return {Status::Refused, "disk pooled VMM: growth while a prompt loan is active"};
     std::string err;
-    if (!pipe_land(err) || !commit_settle(err) || !ver.wait_commit(err) ||
-        !cards_idle("growing disk pooled keys", err) || !ss.kv_disk->wait_async_flush(err))
+    if (!pipe_land(err) || !commit_settle(err) || !ver.wait_commit(err))
+        return {Status::Error, err};
+    if (strict_disk_adapt()) {
+        const int stage = xq_stage;
+        const bool worker = ba_job;
+        if (!finish_loan_return(true, err)) return {Status::Error, err};
+        ba_join();
+        apply_pending(true);
+        if (!xq_drain()) return {Status::Error, "disk pooled VMM: adaptive drain failed"};
+        if (ba_job || xq_stage != 0 || xq_unsettled || !xq.empty() || !pending.empty() ||
+            !pending_spare.empty() || !promoted.empty() || !xq_released.empty() || !xq_spare_released.empty() ||
+            loan_return_.state.active() || loan_return_.residency_pending || !loan_return_.failed.empty() ||
+            loan_return_.worker.joinable())
+            adapt_ok(false, "expert ownership not quiescent");
+        for (const PfPart& p : pf_parts)
+            if (!p.lent.empty()) return {Status::Refused, "disk pooled VMM: prompt loan remains active"};
+        basalt::log::info("basalt serve", "disk pooled VMM: adaptive quiescent, stage before=%d worker=%d "
+                          "queued_total=%lld", stage, (int) worker, (long long) xq_swapped);
+    }
+    if (!cards_idle("growing disk pooled keys", err) || !ss.kv_disk->wait_async_flush(err))
         return {Status::Error, err};
     ss.kv_disk->drain_prefetch();
     const uint64_t need = a->grow_bytes(end_pos);
