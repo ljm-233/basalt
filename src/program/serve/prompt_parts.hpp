@@ -291,10 +291,12 @@ void take_strides(std::vector<Checkpoint>& chain, std::vector<Checkpoint>& to) {
 /// any time; the others are copied. Shortest first.
 template <class Checkpoint>
 std::vector<Checkpoint> share_chain(std::vector<Checkpoint>& from) {
-    std::vector<Checkpoint> strides;
-    take_strides(from, strides);
-    std::vector<Checkpoint> out = from;
-    take_strides(strides, out);
+    // Reserve and finish the fallible copies before moving any source strides.
+    std::vector<Checkpoint> out;
+    out.reserve(from.size());
+    for (const Checkpoint& c : from)
+        if (!is_stride(c)) out.push_back(c);
+    take_strides(from, out);
     std::stable_sort(out.begin(), out.end(), [](const Checkpoint& a, const Checkpoint& b) { return a.ids.size() < b.ids.size(); });
     return out;
 }
