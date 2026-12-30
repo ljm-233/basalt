@@ -309,7 +309,11 @@ inline bool prefer_reverse_disk_windows(const GroupedPlanInput& in, GroupedPlan&
         if (w.chunk_end - w.chunk_begin < 2) return false;
 
     const std::vector<int64_t> reversed(in.chunk_lens.rbegin(), in.chunk_lens.rend());
-    auto windows = partition_super_windows(reversed, in.rb_row_bytes, 0, in.host_budget_bytes);
+    if (plan.max_win_tokens <= 0 || (uint64_t) plan.max_win_tokens > in.host_budget_bytes / in.rb_row_bytes)
+        return false;
+    // Do not let the short tail buy a wider window than the already-accepted forward allocation.
+    const uint64_t original_bytes = (uint64_t) plan.max_win_tokens * in.rb_row_bytes;
+    auto windows = partition_super_windows(reversed, in.rb_row_bytes, 0, original_bytes);
     if (windows.size() != plan.windows.size()) return false;
     const size_t count = in.chunk_lens.size();
     const int64_t total = plan.windows.back().tok_begin + plan.windows.back().tok_count;

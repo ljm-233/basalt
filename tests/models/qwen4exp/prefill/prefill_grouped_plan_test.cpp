@@ -379,6 +379,19 @@ int test_reverse_disk_windows() {
     CHECK((history(original) - history(next)) * 1024 * 10 == 5536481280ll);
     CHECK(next.est_rb_ms == original.est_rb_ms && next.est_kv_saved_ms > original.est_kv_saved_ms);
 
+    // Actual cap=2 run: the partial tail fits under the free budget with an extra chunk,
+    // but not within the original 16-chunk allocation. Repartition against that allocation.
+    auto short_tail = in;
+    short_tail.chunk_lens.assign(67, 4096);
+    short_tail.chunk_lens.back() = 3563;
+    short_tail.host_budget_bytes = 1085ull << 20;
+    const auto before_tail = plan_layer_grouped(short_tail);
+    auto after_tail = before_tail;
+    CHECK(before_tail.windows.size() == 5 && before_tail.max_win_chunks == 16);
+    CHECK(prefer_reverse_disk_windows(short_tail, after_tail));
+    CHECK(after_tail.windows.front().chunk_end == 3 && after_tail.max_win_tokens == before_tail.max_win_tokens);
+    CHECK(history(before_tail) - history(after_tail) == 212992);
+
     auto continuation = in;
     continuation.pos0 = 1;
     auto rejected = plan_layer_grouped(continuation);
