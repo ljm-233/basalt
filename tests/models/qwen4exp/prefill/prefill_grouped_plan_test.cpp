@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -348,6 +349,91 @@ int test_plan_crossover() {
     return 0;
 }
 
+
+int test_reverse_disk_windows() {
+    const auto history = [](const GroupedPlan& p) {
+        int64_t tokens = 0;
+        for (const auto& w : p.windows) tokens += w.tok_begin;
+        return tokens;
+    };
+    GroupedPlanInput in;
+    in.n_groups = 10;
+    in.n_qsa_groups = 10;
+    in.rb_row_bytes = 16384;
+    in.kv_block_bytes = 4096;
+    in.page_size = 4;
+    in.disk_kv = true;
+    in.link_gbps = 28.0;
+    in.host_budget_bytes = 1057ull << 20;
+    in.chunk_lens.assign(180, 4096);
+    in.chunk_lens.back() = 4086;
+    auto original = plan_layer_grouped(in);
+    auto next = original;
+    CHECK(original.use_grouped && original.windows.size() == 12);
+    CHECK(original.windows.front().chunk_end == 16 && original.windows.back().chunk_begin == 176);
+    CHECK(prefer_reverse_disk_windows(in, next));
+    CHECK(next.windows.size() == 12 && next.windows.front().chunk_end == 4);
+    CHECK(next.windows.back().chunk_begin == 164 && next.max_win_tokens == original.max_win_tokens);
+    CHECK(history(original) * 1024 * 10 == 44291850240ll);
+    CHECK(history(next) * 1024 * 10 == 38755368960ll);
+    CHECK((history(original) - history(next)) * 1024 * 10 == 5536481280ll);
+    CHECK(next.est_rb_ms == original.est_rb_ms && next.est_kv_saved_ms > original.est_kv_saved_ms);
+
+    auto continuation = in;
+    continuation.pos0 = 1;
+    auto rejected = plan_layer_grouped(continuation);
+    CHECK(!prefer_reverse_disk_windows(continuation, rejected));
+    auto ram = in;
+    ram.disk_kv = false;
+    rejected = plan_layer_grouped(ram);
+    CHECK(!prefer_reverse_disk_windows(ram, rejected));
+    auto taps = in;
+    taps.tap_bytes_per_chunk = 4096;
+    rejected = plan_layer_grouped(taps);
+    CHECK(!prefer_reverse_disk_windows(taps, rejected));
+
+    // Independently enumerate optimal partitions with the original number of windows and allocation cap.
+    constexpr int64_t inf = std::numeric_limits<int64_t>::max() / 4;
+    size_t changed = 0;
+    for (int n = 8; n <= 48; ++n) for (int width = 2; width <= 20; ++width)
+      for (int tail : {1, 1024, 4095, 4096}) {
+        in.chunk_lens.assign(n, 4096);
+        in.chunk_lens.back() = tail;
+        in.host_budget_bytes = ((uint64_t) width * 4096 + 2048) * in.rb_row_bytes;
+        const auto before = plan_layer_grouped(in);
+        auto after = before;
+        if (!prefer_reverse_disk_windows(in, after)) {
+            CHECK(history(before) == history(after));
+            continue;
+        }
+        ++changed;
+        CHECK(after.windows.size() == before.windows.size());
+        CHECK(after.max_win_tokens <= before.max_win_tokens);
+        CHECK(super_windows_cover_chunks(after.windows, in.chunk_lens.size()));
+        std::vector<int64_t> prefix(n + 1);
+        for (int i = 0; i < n; ++i) prefix[i + 1] = prefix[i] + in.chunk_lens[i];
+        std::vector<std::vector<int64_t>> dp(after.windows.size() + 1, std::vector<int64_t>(n + 1, inf));
+        dp[0][0] = 0;
+        for (size_t r = 1; r < dp.size(); ++r) for (int i = 0; i <= n; ++i)
+          for (int j = i + 2; j <= n; ++j) {
+            if (prefix[j] - prefix[i] > before.max_win_tokens) break;
+            if (dp[r - 1][i] < inf)
+                dp[r][j] = std::min(dp[r][j], dp[r - 1][i] + prefix[i]);
+          }
+        for (const auto& w : after.windows) {
+            CHECK(w.chunk_end - w.chunk_begin >= 2);
+            CHECK(w.tok_begin == prefix[w.chunk_begin]);
+            CHECK(w.tok_count == prefix[w.chunk_end] - prefix[w.chunk_begin]);
+            CHECK((uint64_t) w.tok_count * in.rb_row_bytes <= in.host_budget_bytes);
+        }
+        CHECK(history(after) < history(before));
+        CHECK(history(after) == dp.back().back());
+    }
+    CHECK(changed > 0);
+    std::printf("reverse disk oracle: %zu improved partitions, original budget intact\n", changed);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -361,6 +447,7 @@ int main() {
     if (test_resident_plan_and_rb_ownership() != 0) return 1;
     if (test_resident_empty_stage_binding() != 0) return 1;
     if (test_plan_crossover() != 0) return 1;
+    if (test_reverse_disk_windows() != 0) return 1;
     std::printf("prefill_grouped_plan_test: ok\n");
     return 0;
 }
