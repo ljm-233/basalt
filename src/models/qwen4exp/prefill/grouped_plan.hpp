@@ -67,6 +67,33 @@ inline uint64_t grouped_host_budget_bytes(uint64_t avail_mib) {
     return std::min(share, kMaxMib) << 20;
 }
 
+// Resident-KV prototype: 8 chunks of 4096 tokens, 2 QSA layers per group (5 groups for Qwen4's 10 QSA layers).
+// The first release is intentionally narrow; unsupported shapes fall back before any KV is modified.
+inline constexpr size_t kResidentGroupedChunkCount = 8;
+inline constexpr int64_t kResidentGroupedChunkTokens = 4096;
+inline constexpr int64_t kResidentGroupedQsaPerGroup = 2;
+inline constexpr uint64_t kResidentGroupedHostRbCapBytes = uint64_t{512} << 20;
+
+inline bool resident_grouped_chunk_shape(const std::vector<int64_t>& chunk_lens) {
+    if (chunk_lens.size() != kResidentGroupedChunkCount) return false;
+    for (size_t i = 0; i + 1 < chunk_lens.size(); ++i)
+        if (chunk_lens[i] != kResidentGroupedChunkTokens) return false;
+    return !chunk_lens.empty() && chunk_lens.back() > 0 && chunk_lens.back() <= kResidentGroupedChunkTokens;
+}
+
+inline uint64_t resident_grouped_host_budget_bytes(uint64_t avail_mib) {
+    return std::min(grouped_host_budget_bytes(avail_mib), kResidentGroupedHostRbCapBytes);
+}
+
+// Resident mode never exposes a grouped KV stage: qsa.cpp must fall back to m.stage and keep grouped_stage_live false.
+inline bool resident_grouped_stage_live(bool resident_mode, bool grp_has_staged_qsa) noexcept {
+    return !resident_mode && grp_has_staged_qsa;
+}
+
+inline const void* resident_grouped_stage_ptr(bool resident_mode, int64_t grp_qsa_count, const void* stage_slots) noexcept {
+    return resident_mode ? nullptr : (grp_qsa_count > 0 ? stage_slots : nullptr);
+}
+
 /// One super-chunk window [chunk_begin, chunk_end) over the prompt's chunk sequence.
 struct SuperWindow {
     size_t chunk_begin = 0;
@@ -125,6 +152,37 @@ inline std::vector<SuperWindow> partition_super_windows(const std::vector<int64_
         i = j;
     }
     return out;
+}
+
+/// A valid window plan owns every prompt chunk exactly once, in contiguous order (no gaps or overlaps).
+inline bool super_windows_cover_chunks(const std::vector<SuperWindow>& windows, size_t n_chunks) {
+    if (n_chunks == 0) return false;
+    size_t next = 0;
+    for (const SuperWindow& w : windows) {
+        if (w.chunk_begin != next || w.chunk_end <= w.chunk_begin || w.chunk_end > n_chunks) return false;
+        next = w.chunk_end;
+    }
+    return next == n_chunks;
+}
+
+/// Resident-KV planning uses only host-Rb partitioning; there is no KV transfer benefit estimate to apply.
+inline GroupedPlan plan_resident_grouped(const GroupedPlanInput& in) {
+    GroupedPlan plan;
+    if (in.chunk_lens.size() < 2 || in.n_groups <= 1 || in.rb_row_bytes == 0 || in.host_budget_bytes == 0)
+        return plan;
+    const uint64_t budget = std::min(in.host_budget_bytes, kResidentGroupedHostRbCapBytes);
+    plan.windows = partition_super_windows(in.chunk_lens, in.rb_row_bytes, in.tap_bytes_per_chunk, budget);
+    if (!super_windows_cover_chunks(plan.windows, in.chunk_lens.size())) return GroupedPlan{};
+    for (const SuperWindow& w : plan.windows) {
+        // A one-chunk window gains no expert locality and would mix normal and grouped paths; fall back cleanly.
+        if (w.chunk_end - w.chunk_begin < 2) return GroupedPlan{};
+        plan.max_win_tokens = std::max(plan.max_win_tokens, w.tok_count);
+        plan.max_win_chunks = std::max(plan.max_win_chunks, w.chunk_end - w.chunk_begin);
+    }
+    plan.use_grouped = true;
+    plan.est_kv_saved_ms = 0.0;
+    plan.est_rb_ms = 0.0;
+    return plan;
 }
 
 /// Decides whether layer-grouped prefill beats chunk-major prefill under the hardware bandwidth and host RAM budget.
