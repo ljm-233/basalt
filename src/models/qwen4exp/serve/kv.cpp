@@ -595,6 +595,23 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
     int64_t reserve_b = ((int64_t) o.vram_reserve_mib << 20) + headroom;
     // Signed: the shrink frees any shortfall below the reserve and headroom as well as the grow.
     int64_t room = read_kv_vram_room(sd.idx, reserve_b);
+    // Read-only forecast for the daily single-card resident KV path. Both ceilings use this same room snapshot and
+    // fresh(c) already accounts for held pool pages. The forecast does not affect allocation or eviction.
+    if (basalt::core::exp_flag("kv_capacity_forecast") == 1 && sd.idx == 0 && stages.empty() && o.batch <= 1 &&
+        !s.kv_disk && xc.segmented() && had >= 0) {
+        const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+        const int64_t floor = cache_floor_slots_side(sd);
+        const int64_t cache_spare = gran * basalt::program::kv_cache_spare_granules(
+            xc.mapped_bytes(), gran, std::min<int64_t>(floor, xc.full_slots()),
+            [&](int64_t keep) { return xc.slots_after_shrink(keep); });
+        const std::vector<int64_t> backed{had}, limit{s.max_cells};
+        const auto grow = [&](size_t, int64_t c) { return fresh(c); };
+        const auto keep = basalt::program::kv_ceiling(backed, limit, std::max<int64_t>(0, room), grow);
+        const auto maximum = basalt::program::kv_ceiling(backed, limit, std::max<int64_t>(0, room + cache_spare), grow);
+        basalt::log::info("basalt serve", "KV capacity forecast: had=%lld request=%lld min=%lld keep_slots=%lld floor_slots=%lld keep_cells=%lld max_cells=%lld room_bytes=%lld fresh_bytes=%lld cache_spare_bytes=%lld",
+            (long long) had, (long long) cells, (long long) min_cells, (long long) before, (long long) floor,
+            (long long) keep.cells, (long long) maximum.cells, (long long) room, (long long) add, (long long) cache_spare);
+    }
     // a grow fits the room when its new device memory does; one the floor's free pages cover takes none
     const auto in_room = [&](int64_t a) { return a <= room || (a == 0 && pool_floor_free(sd.idx) > 0); };
     if (!shrink && !in_room(add)) { e.clear(); return false; }
