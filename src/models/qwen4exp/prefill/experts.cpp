@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "mmq_wait_diag.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -10,6 +11,12 @@ namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::Experts::execute() {
+    if (auto* p = mmq_diag::active) {
+        if (T <= 0 || l < 0 || (mmq_diag::U) l != p->layers % 40) p->reason |= mmq_diag::inconsistent;
+        ++p->layers;
+        p->rows += T;
+        if (stream_all) ++p->streamed;
+    }
     if (fused_l) {
         if (!fused()) return false;
     } else if (fp4_fused_l) {
