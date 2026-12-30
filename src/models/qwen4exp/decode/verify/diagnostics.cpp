@@ -14,6 +14,7 @@
 #include "basalt/log.hpp"
 #include <atomic>
 #include <chrono>
+#include <mutex>
 #include <cstdio>
 #include <string>
 #include <thread>
@@ -22,22 +23,54 @@ namespace basalt::core {
 using namespace verify_detail;
 
 namespace verify_detail {
-std::atomic<Verifier*> g_live[kLiveMax];
-std::atomic<const Verifier*> g_diag_verifier{nullptr};
+// Registry pointers are borrowed only while the lock keeps init/destruction from changing their lifetime.
+static std::mutex g_live_mu;
+static Verifier* g_live[kLiveMax]{};
+static const Verifier* g_diag_verifier = nullptr;
+bool register_live_verifier(Verifier* verifier) {
+    std::lock_guard<std::mutex> registry(g_live_mu);
+    if (verifier == nullptr) return false;
+    Verifier** free_slot = nullptr;
+    for (auto& slot : g_live) {
+        if (slot == verifier) { g_diag_verifier = verifier; return true; }
+        if (slot == nullptr && free_slot == nullptr) free_slot = &slot;
+    }
+    if (free_slot == nullptr) return false;
+    *free_slot = verifier;
+    g_diag_verifier = verifier;
+    return true;
+}
+void unregister_live_verifier(Verifier* verifier) {
+    std::lock_guard<std::mutex> registry(g_live_mu);
+    if (g_diag_verifier == verifier) g_diag_verifier = nullptr;
+    for (auto& slot : g_live)
+        if (slot == verifier) slot = nullptr;
+    if (g_diag_verifier == nullptr)
+        for (auto* slot : g_live)
+            if (slot != nullptr) { g_diag_verifier = slot; break; }
+}
 void diag_active_verifier(std::FILE* f) {
+    std::unique_lock<std::mutex> registry(g_live_mu, std::try_to_lock);
+    if (!registry.owns_lock()) return; // watchdog reporting must not wait on registry transitions
     int live = 0;
-    for (auto& slot : g_live) live += slot.load() != nullptr ? 1 : 0;
+    for (auto& slot : g_live) live += slot != nullptr ? 1 : 0;
     if (live > 1) {   // a layer split's stages (and a pipelined pair's chains): each one's window
         for (auto& slot : g_live)
-            if (const Verifier* v = slot.load()) v->diag(f);
+            if (const Verifier* v = slot) v->diag(f);
         return;
     }
-    if (const Verifier* v = g_diag_verifier.load()) v->diag(f);
+    if (const Verifier* v = g_diag_verifier) v->diag(f);
 }
 // every live verifier (a layer split has one per stage), for the release before the engine ends
 void release_live_verifiers(std::FILE* f) {
+    std::unique_lock<std::mutex> registry(g_live_mu, std::try_to_lock);
+    if (!registry.owns_lock()) {
+        gpu_left_running().store(true);
+        if (f != nullptr) std::fprintf(f, "basalt: verifier registry busy; GPU completion not confirmed\n");
+        return;
+    }
     for (auto& slot : g_live)
-        if (Verifier* v = slot.load()) {
+        if (Verifier* v = slot) {
             const Clock::time_point t0 = Clock::now();
             const bool done = v->retire_window(5000);
             if (f != nullptr)
