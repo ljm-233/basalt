@@ -476,3 +476,10 @@ if(BUILD_TESTING)
     basalt_cpu_test(NAME direct_file_async_test COMMAND direct_file_async_test)
   endif()
 endif()
+
+# Preserving resident experts from optional long-prompt headroom (CPU-only).
+add_executable(kv_prefill_headroom_test tests/models/qwen4exp/prefill/kv_prefill_headroom_test.cpp)
+target_include_directories(kv_prefill_headroom_test PRIVATE src/models/qwen4exp/serve)
+target_link_libraries(kv_prefill_headroom_test PRIVATE warnings)
+basalt_embed_manifest(kv_prefill_headroom_test)
+basalt_cpu_test(NAME kv_prefill_headroom_test COMMAND kv_prefill_headroom_test)
