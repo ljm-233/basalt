@@ -187,4 +187,4 @@ left a [tip](https://github.com/sponsors/jesdga95).
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+Upstream MIT; fork-owned additions and modifications under MITNC-1.1. See [license scope](LICENSE-SCOPE.md), [MITNC-1.1](LICENSE), [upstream MIT](LICENSE.upstream-MIT) and [third-party notices](THIRD_PARTY_LICENSES).
