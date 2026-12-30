@@ -94,6 +94,12 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
             for (const std::string& x : errs)
                 if (!x.empty()) { e = x; break; }
     }
+    static const bool chunk_receipt = basalt::core::exp_flag("ple_chunk_receipt") == 1;
+    if (chunk_receipt && ok && ss.ple.table->mode() == basalt::kernels::PleIo::Direct) {
+        const auto io = ss.ple.table->io_report();
+        basalt::log::info("basalt prefill", "PLE chunk receipt: offset=%lld tokens=%lld tickets=%d %s",
+                          (long long) c0, (long long) T, nt, io.c_str());
+    }
     if (m.tp_sync != nullptr && m.tp_ple != nullptr && m.tp_sync->rank == 0) {
         TpPleShare& sh = *m.tp_ple;
         {
