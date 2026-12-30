@@ -58,7 +58,7 @@ static void advise_routed(ExpertDispatch& d, const int32_t* ids, int64_t n, uint
     }
     if (m > 0) {
         // Timestamp immediately before the native hint call; never reuse the later CPU job timestamp for it.
-        if (shadow_w) phase_shadow::note_hint(shadow_w, d.layers, m);
+        if (shadow_w) phase_shadow::note_hint(shadow_w, d.layers, m, want);
         d.src->advise_cpu(d.layers, want, m);
     }
 }

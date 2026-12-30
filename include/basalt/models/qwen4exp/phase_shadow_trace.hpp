@@ -285,7 +285,7 @@ struct CandidateInput {
 };
 
 struct RouteRec { uint16_t layer; int16_t expert; int8_t kind; uint8_t pad; uint64_t route_ns; };
-struct HintRec { uint16_t layer; uint16_t count; uint32_t pad; uint64_t hint_ns; };
+struct HintRec { uint16_t layer; uint16_t count; bool known; uint64_t hint_ns; uint8_t mask[kExperts / 8]; };
 struct JobRec { uint16_t layer; int16_t expert; uint8_t origin; uint8_t pad; uint64_t bytes; uint64_t cpu_ns; };
 struct FileJob { uint64_t cpu_job_ns; uint64_t bytes; int32_t expert; uint8_t origin; };
 
@@ -294,7 +294,7 @@ struct WindowRec {
     uint8_t invalid_reason = InvalidNone, cand_reason = CandUnknown;
     const void* dispatch = nullptr;
     RequestState* req_state = nullptr;
-    uint64_t req = 0, w = 0, begin_ns = 0, end_ns = 0;
+    uint64_t req = 0, w = 0, begin_ns = 0, cand_available_ns = 0, end_ns = 0;
     int64_t pos = 0, ba_win = 0, layers = 0;
     int32_t route_k = 0;
     uint32_t route_n = 0, hint_n = 0, job_n = 0;
@@ -388,6 +388,7 @@ struct Scope {
         window_rec.ba_win = ba_win;
         window_rec.begin_ns = now();
         snapshot_candidates(window_rec, ci, active_request_state);
+        if (window_rec.cand_valid) window_rec.cand_available_ns = now();
         if (attempt) attempt->admitted();
         owner.store(dispatch, std::memory_order_release);
         std::fprintf(stderr, "phase_shadow window_begin req=%llu w=%llu pos=%lld ba_win=%lld ns=%llu\n",
@@ -447,8 +448,9 @@ struct Scope {
                     hex[2 * i + 1] = digits[window_rec.cand[i] & 15u];
                 }
                 hex[kResBytes * 2] = 0;
-                ob.add("phase_shadow candidates req=%llu w=%llu valid=1 bits=%d hex=%s\n",
-                       (unsigned long long) window_rec.req, (unsigned long long) window_rec.w, kResBits, hex);
+                ob.add("phase_shadow candidates req=%llu w=%llu valid=1 bits=%d available_ns=%llu hex=%s\n",
+                       (unsigned long long) window_rec.req, (unsigned long long) window_rec.w, kResBits,
+                       (unsigned long long) window_rec.cand_available_ns, hex);
             } else {
                 ob.add("phase_shadow candidates req=%llu w=%llu valid=0 reason=%s\n",
                        (unsigned long long) window_rec.req, (unsigned long long) window_rec.w,
@@ -456,9 +458,16 @@ struct Scope {
             }
             for (uint32_t i = 0; i < window_rec.hint_n && !ob.over; ++i) {
                 const HintRec& h = window_rec.hints[i];
-                ob.add("phase_shadow hint req=%llu w=%llu layer=%u n=%u ns=%llu\n",
+                char mask[kExperts / 4 + 1];
+                static const char* digits = "0123456789abcdef";
+                for (size_t j = 0; j < sizeof(h.mask); ++j) {
+                    mask[2*j] = digits[h.mask[j] >> 4]; mask[2*j+1] = digits[h.mask[j] & 15u];
+                }
+                mask[sizeof(h.mask)*2] = 0;
+                ob.add("phase_shadow hint req=%llu w=%llu layer=%u n=%u ns=%llu known=%d mask=%s\n",
                        (unsigned long long) window_rec.req, (unsigned long long) window_rec.w,
-                       (unsigned) h.layer, (unsigned) h.count, (unsigned long long) h.hint_ns);
+                       (unsigned) h.layer, (unsigned) h.count, (unsigned long long) h.hint_ns,
+                       int(h.known), mask);
             }
             for (uint32_t i = 0; i < window_rec.route_n && !ob.over; ++i) {
                 const RouteRec& r = window_rec.routes[i];
@@ -529,7 +538,7 @@ inline void mark_overflow(uint64_t w, uint8_t reason) noexcept {
     }
 }
 
-inline void note_hint(uint64_t w, int64_t layer, int64_t n) noexcept {
+inline void note_hint(uint64_t w, int64_t layer, int64_t n, const int32_t* ids = nullptr) noexcept {
     WindowRec* win = win_for(w);
     if (!win) return;
     if (win->hint_n >= kMaxHints) {
@@ -537,7 +546,15 @@ inline void note_hint(uint64_t w, int64_t layer, int64_t n) noexcept {
         mark_overflow(w, InvalidOverflowHint);
         return;
     }
-    win->hints[win->hint_n++] = {(uint16_t) layer, (uint16_t) (n < 0 ? 0 : n), 0, now()};
+    HintRec h{}; h.layer = (uint16_t) layer; h.count = (uint16_t) (n < 0 ? 0 : n);
+    h.known = ids && n > 0 && n <= kExperts && layer >= 0 && layer < kLayers;
+    if (h.known) for (int64_t j = 0; j < n; ++j) {
+        const int32_t e = ids[j];
+        if (e < 0 || e >= kExperts || (h.mask[(size_t)e >> 3] & (1u << (e & 7)))) { h.known = false; break; }
+        h.mask[(size_t)e >> 3] |= (uint8_t)(1u << (e & 7));
+    }
+    if (!h.known) std::memset(h.mask, 0, sizeof h.mask);
+    h.hint_ns = now(); win->hints[win->hint_n++] = h;
 }
 
 inline void note_routes(uint64_t w, int64_t layer, const int32_t* ids, const int32_t* kind, int64_t n,
