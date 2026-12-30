@@ -67,9 +67,9 @@ inline uint64_t grouped_host_budget_bytes(uint64_t avail_mib) {
     return std::min(share, kMaxMib) << 20;
 }
 
-// Resident experiment: 8–33 chunks of 4096 tokens, 2 QSA layers per group; bound each host window.
+// Resident experiment: 8–65 chunks of 4096 tokens, 2 QSA layers per group; bound each host window.
 inline constexpr size_t kResidentGroupedMinChunks = 8;
-inline constexpr size_t kResidentGroupedMaxChunks = 33;
+inline constexpr size_t kResidentGroupedMaxChunks = 65;
 inline constexpr int64_t kResidentGroupedChunkTokens = 4096;
 inline constexpr int64_t kResidentGroupedQsaPerGroup = 2;
 inline constexpr uint64_t kResidentGroupedHostRbCapBytes = uint64_t{512} << 20;
