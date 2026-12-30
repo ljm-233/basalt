@@ -50,6 +50,15 @@ int main() {
     require(mmq_ahead_future(16, 32, group));
     require(mmq_ahead_ready(kStagerReadyReady));
     require(!mmq_ahead_ready(kStagerReadyUnready) && !mmq_ahead_ready(kStagerReadyWaiter));
+    const int32_t mapped[] = {-1, 32, -1, 63};
+    require(mmq_ahead_mapping_clear(false, nullptr, 0, 99));
+    require(mmq_ahead_mapping_clear(false, mapped, 4, 1));
+    require(mmq_ahead_mapping_clear(true, mapped, 4, 0));
+    require(!mmq_ahead_mapping_clear(true, mapped, 4, 1));
+    require(mmq_ahead_mapping_clear(true, mapped, 4, 2));
+    require(!mmq_ahead_mapping_clear(true, mapped, 4, 3));
+    require(!mmq_ahead_mapping_clear(true, mapped, 4, 4));
+    require(!mmq_ahead_mapping_clear(true, nullptr, 4, 0));
     Walk original, limited, ready_original, ready_limited;
     require(walk(40, 0, 0, false, false, &original) == walk(40, 0, 0, true, false, &limited));
     require(original.front() == 31 && limited.front() == 16);

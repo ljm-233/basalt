@@ -4,6 +4,11 @@
 #include "prompt_read.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
+#include "../prefill/mmq_wait_diag.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/log.hpp"
+#include <cerrno>
+#include <optional>
 
 #include <algorithm>
 #include <cstdlib>
@@ -12,6 +17,42 @@
 #include <vector>
 
 namespace basalt::models::qwen4exp::serve {
+
+namespace {
+namespace md = basalt::prefill::mmq_diag;
+bool mmq_enabled() noexcept {
+    static const bool enabled = [] {
+        try { return basalt::core::exp_flag("mmq_wait_diag") == 1; }
+        catch (...) { return false; }
+    }();
+    return enabled;
+}
+bool ready_profile_on() noexcept {
+    static const bool on = [] {
+        try { return basalt::core::exp_flag("stager_wait_profile") == 1; }
+        catch (...) { return false; }
+    }();
+    return on;
+}
+thread_local md::U part_seq = 0;
+
+// Provisional until read_finish and the enclosing serial request both succeed.
+void mmq_part(const md::Part& p, int rows, bool window, bool ok) noexcept {
+    const int saved = errno;
+    const unsigned reason = p.reason | (!ok ? md::incomplete : 0u);
+    const auto t = reason ? md::Times{} : p.times;
+    try {
+        basalt::log::info("basalt prefill",
+            "mmq_wait part=%llu reason=%u window=%d rows=%d layers=%llu stream=%llu mixed=%llu empty=%llu"
+            " eligible=%llu fallback=%llu groups=%llu blocked=%llu pre_ns=%llu worst_ns=%llu"
+            " required=%llu,%llu,%llu future=%llu,%llu,%llu",
+            ++part_seq, reason, int(window), rows, p.layers, p.streamed, p.mixed, p.empty, p.eligible,
+            p.fallback, t.groups, t.blocked, t.pre, t.worst, t.required.jobs, t.required.misses,
+            t.required.ns, t.future.jobs, t.future.misses, t.future.ns);
+    } catch (...) {}
+    errno = saved;
+}
+}  // namespace
 
 int Engine::mtp_store_for_slot(int b) const {
     return prompt_store(batch_spec, b, mtp.main_store());
@@ -247,12 +288,29 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
         }
         return ok;
     };
+    std::optional<md::Part> part;
+    std::optional<md::Bind> bind;
+    if (mmq_enabled()) {
+        auto& p = part.emplace();
+        if (!self || b != 0 || o.batch > 1 || !no_spec || slots_running_ > 1 || r.beside || r.between ||
+            r.others || r.n_tokens <= 0 || has_mixed_images || own_table || sp.embd_rows || adapter_of(b) >= 0 ||
+            mail_.on() || multi_gpu || tp.active || peer.valid() || !xpeers.empty() || !stages.empty() ||
+            !pstages.empty() || g.n_layers != 40 || g.n_expert != 256)
+            p.reason |= md::unsupported;
+        if (!ready_profile_on()) p.reason |= md::no_profile;
+        bind.emplace(&p);
+    }
     const bool ok = slot_read_with_mrope(window, own_table, [&](bool select) {
         if (select) vis_select(b); else vis_unselect();
     }, read_window, read_prompt);
     sp.should_stop = nullptr;
     read_no_split_ = false;
     committed = ok;
+    if (part) {
+        bind.reset();
+        if (!part->complete(r.n_tokens, g.n_layers, window)) part->reason |= md::incomplete;
+        mmq_part(*part, r.n_tokens, window, ok);
+    }
     claim_guard.set_keep(ok);   // a completed read's claim stays for read_finish; a failed read rolls it back
     return ok ? 0 : 1;
 }
@@ -314,7 +372,15 @@ bool Engine::read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_token
     reading_claims.finish(b);
     sp.set_ple_warm(nullptr, 0, 0, 0);
     if (!drive.d.usage.empty() && stages.empty() && !sp.route_hist_take(hist, hist_tokens)) hist.clear();
-    return read_release(hist, true, e);
+    const bool released = read_release(hist, true, e);
+    if (mmq_enabled()) {
+        const int saved = errno;
+        try {
+            basalt::log::info("basalt prefill", "mmq_wait end=%llu release_ok=%d", part_seq, int(released));
+        } catch (...) {}
+        errno = saved;
+    }
+    return released;
 }
 
 // Between two chunks of a read with other slots' windows between them: the chunk's loan goes back and the prompt path lets go
