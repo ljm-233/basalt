@@ -340,8 +340,21 @@ void Runtime::shed_if_low() {
         park_shed_drop_.reset();
         return;
     }
+    // A low judgement may predate natural recovery; don't drop reusable state on a stale sample.
+    basalt::platform::ram_guard_refresh();
+    if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok && !basalt::platform::ram_guard_commit_low()) {
+        park_shed_drop_.reset();
+        return;
+    }
     const uint64_t drop = basalt::platform::ram_guard_drops();
-    if (shed_park_pool()) park_shed_drop_ = drop;
+    if (shed_park_pool()) {
+        park_shed_drop_ = drop;
+        basalt::platform::ram_guard_refresh();
+        if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok && !basalt::platform::ram_guard_commit_low()) {
+            park_shed_drop_.reset();
+            return;
+        }
+    }
     if (park_shed_drop_ == drop) {
         basalt::core::Admission room;
         (void) capture_admit(0, untiered_park_floor(), &room);
@@ -368,6 +381,7 @@ void Runtime::shed_if_low() {
                           pooled >> 20);
     const uint64_t before = basalt::platform::available_memory();
     basalt::platform::release_free_heap();
+    basalt::platform::ram_guard_refresh();
     const uint64_t after = basalt::platform::available_memory();
     basalt::log::info("basalt serve", "RAM guard: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
                       (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
