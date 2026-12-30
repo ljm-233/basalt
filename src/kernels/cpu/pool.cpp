@@ -664,7 +664,7 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     const bool hybrid_kq = topo_.is_hybrid && cpu_avx2_ok() && !cpu_avx512_ok() && fine_kq(f.gu_type) && fine_kq(f.d_type);
     const auto iq_single_fmt = [](const NativeFmt& q) {
         return q.gu_type == GGML_TYPE_IQ3_XXS && q.up_type == GGML_TYPE_IQ3_XXS &&
-               q.d_type == GGML_TYPE_IQ4_NL && q.n_embd == 2560 && q.n_ff == 640 &&
+               q.d_type == GGML_TYPE_IQ4_NL && q.n_embd == 2048 && q.n_ff == 512 &&
                !q.down_sectors && !q.sparse_down;
     };
     bool hybrid_iq = topo_.is_hybrid && cpu_avx2_ok() && !cpu_avx512_ok() &&
