@@ -124,7 +124,10 @@ int test_resident_grouped_shape_and_budget() {
     std::vector<int64_t> short_chunks(7, 4096);
     CHECK(!resident_grouped_chunk_shape(short_chunks));
     CHECK(resident_grouped_chunk_shape(std::vector<int64_t>(33, 4096)));
-    CHECK(!resident_grouped_chunk_shape(std::vector<int64_t>(34, 4096)));
+    CHECK(resident_grouped_chunk_shape(std::vector<int64_t>(34, 4096)));
+    CHECK(resident_grouped_chunk_shape(std::vector<int64_t>(64, 4096)));
+    CHECK(resident_grouped_chunk_shape(std::vector<int64_t>(65, 4096)));
+    CHECK(!resident_grouped_chunk_shape(std::vector<int64_t>(66, 4096)));
     std::vector<int64_t> early_short = full;
     early_short[0] = 4095;
     CHECK(!resident_grouped_chunk_shape(early_short));
@@ -212,6 +215,19 @@ int test_resident_plan_and_rb_ownership() {
     CHECK(pl.windows[4].chunk_end - pl.windows[4].chunk_begin == 2);
     CHECK(pl.windows[4].tok_count == 4096 + 231 && pl.windows[4].tok_begin == 31 * 4096);
     for (const auto& w : pl.windows) CHECK((uint64_t) w.tok_count * long_read.rb_row_bytes <= long_read.host_budget_bytes);
+    // Actual 256K full window count and the just-over-256K tail boundary.
+    long_read.chunk_lens.assign(64, 4096);
+    auto p256 = plan_resident_grouped(long_read);
+    CHECK(p256.use_grouped && p256.windows.size() == 8 && p256.max_win_chunks == 8);
+    CHECK(super_windows_cover_chunks(p256.windows, 64));
+    for (const auto& w : p256.windows) CHECK(w.tok_count == 32768);
+    long_read.chunk_lens.push_back(1);
+    p256 = plan_resident_grouped(long_read);
+    CHECK(p256.use_grouped && p256.windows.size() == 9 && p256.max_win_chunks == 8);
+    CHECK(super_windows_cover_chunks(p256.windows, 65));
+    CHECK(p256.windows[7].chunk_end - p256.windows[7].chunk_begin == 7);
+    CHECK(p256.windows[8].tok_begin == 63 * 4096 && p256.windows[8].tok_count == 4097);
+    for (const auto& w : p256.windows) CHECK((uint64_t) w.tok_count * long_read.rb_row_bytes <= long_read.host_budget_bytes);
     // A previous two-chunk window may not become a singleton during rebalance.
     long_read.chunk_lens.assign(9, 4096);
     long_read.host_budget_bytes = 128ull << 20;
