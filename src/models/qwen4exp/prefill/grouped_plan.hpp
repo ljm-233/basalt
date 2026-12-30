@@ -67,15 +67,15 @@ inline uint64_t grouped_host_budget_bytes(uint64_t avail_mib) {
     return std::min(share, kMaxMib) << 20;
 }
 
-// Resident-KV prototype: 8 chunks of 4096 tokens, 2 QSA layers per group (5 groups for Qwen4's 10 QSA layers).
-// The first release is intentionally narrow; unsupported shapes fall back before any KV is modified.
-inline constexpr size_t kResidentGroupedChunkCount = 8;
+// Resident experiment: 8–33 chunks of 4096 tokens, 2 QSA layers per group; bound each host window.
+inline constexpr size_t kResidentGroupedMinChunks = 8;
+inline constexpr size_t kResidentGroupedMaxChunks = 33;
 inline constexpr int64_t kResidentGroupedChunkTokens = 4096;
 inline constexpr int64_t kResidentGroupedQsaPerGroup = 2;
 inline constexpr uint64_t kResidentGroupedHostRbCapBytes = uint64_t{512} << 20;
 
 inline bool resident_grouped_chunk_shape(const std::vector<int64_t>& chunk_lens) {
-    if (chunk_lens.size() != kResidentGroupedChunkCount) return false;
+    if (chunk_lens.size() < kResidentGroupedMinChunks || chunk_lens.size() > kResidentGroupedMaxChunks) return false;
     for (size_t i = 0; i + 1 < chunk_lens.size(); ++i)
         if (chunk_lens[i] != kResidentGroupedChunkTokens) return false;
     return !chunk_lens.empty() && chunk_lens.back() > 0 && chunk_lens.back() <= kResidentGroupedChunkTokens;
@@ -168,11 +168,26 @@ inline bool super_windows_cover_chunks(const std::vector<SuperWindow>& windows, 
 /// Resident-KV planning uses only host-Rb partitioning; there is no KV transfer benefit estimate to apply.
 inline GroupedPlan plan_resident_grouped(const GroupedPlanInput& in) {
     GroupedPlan plan;
-    if (in.chunk_lens.size() < 2 || in.n_groups <= 1 || in.rb_row_bytes == 0 || in.host_budget_bytes == 0)
+    if (!resident_grouped_chunk_shape(in.chunk_lens) || in.n_groups <= 1 || in.rb_row_bytes == 0 || in.host_budget_bytes == 0)
         return plan;
     const uint64_t budget = std::min(in.host_budget_bytes, kResidentGroupedHostRbCapBytes);
     plan.windows = partition_super_windows(in.chunk_lens, in.rb_row_bytes, in.tap_bytes_per_chunk, budget);
     if (!super_windows_cover_chunks(plan.windows, in.chunk_lens.size())) return GroupedPlan{};
+    // A singleton tail can borrow one chunk from its predecessor without increasing the host-Rb cap.
+    if (plan.windows.size() > 1 && plan.windows.back().chunk_end - plan.windows.back().chunk_begin == 1) {
+        auto& tail = plan.windows.back();
+        auto& prev = plan.windows[plan.windows.size() - 2];
+        if (prev.chunk_end - prev.chunk_begin < 3) return GroupedPlan{};
+        const int64_t moved = in.chunk_lens[tail.chunk_begin - 1];
+        const uint64_t tokens = (uint64_t) (tail.tok_count + moved);
+        if (in.tap_bytes_per_chunk > budget / 2 ||
+            in.rb_row_bytes > (budget - 2 * in.tap_bytes_per_chunk) / tokens) return GroupedPlan{};
+        --prev.chunk_end;
+        --tail.chunk_begin;
+        prev.tok_count -= moved;
+        tail.tok_begin -= moved;
+        tail.tok_count += moved;
+    }
     for (const SuperWindow& w : plan.windows) {
         // A one-chunk window gains no expert locality and would mix normal and grouped paths; fall back cleanly.
         if (w.chunk_end - w.chunk_begin < 2) return GroupedPlan{};

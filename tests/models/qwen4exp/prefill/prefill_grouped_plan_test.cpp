@@ -123,6 +123,8 @@ int test_resident_grouped_shape_and_budget() {
     CHECK(resident_grouped_chunk_shape(tail));
     std::vector<int64_t> short_chunks(7, 4096);
     CHECK(!resident_grouped_chunk_shape(short_chunks));
+    CHECK(resident_grouped_chunk_shape(std::vector<int64_t>(33, 4096)));
+    CHECK(!resident_grouped_chunk_shape(std::vector<int64_t>(34, 4096)));
     std::vector<int64_t> early_short = full;
     early_short[0] = 4095;
     CHECK(!resident_grouped_chunk_shape(early_short));
@@ -197,6 +199,23 @@ int test_resident_plan_and_rb_ownership() {
     auto singleton = in;
     singleton.host_budget_bytes = 100ull << 20;
     CHECK(!plan_resident_grouped(singleton).use_grouped);
+    // Actual 128K resident layout: 32 full chunks plus short tail; rebalance 8+8+8+8+1 to 8+8+8+7+2.
+    auto long_read = in;
+    long_read.chunk_lens.assign(33, 4096);
+    long_read.chunk_lens.back() = 231;
+    long_read.pos0 = 37;
+    long_read.rb_row_bytes = 8192ull * 2ull;
+    const auto pl = plan_resident_grouped(long_read);
+    CHECK(pl.use_grouped && pl.windows.size() == 5 && pl.max_win_chunks == 8);
+    CHECK(super_windows_cover_chunks(pl.windows, long_read.chunk_lens.size()));
+    CHECK(pl.windows[3].chunk_end - pl.windows[3].chunk_begin == 7);
+    CHECK(pl.windows[4].chunk_end - pl.windows[4].chunk_begin == 2);
+    CHECK(pl.windows[4].tok_count == 4096 + 231 && pl.windows[4].tok_begin == 31 * 4096);
+    for (const auto& w : pl.windows) CHECK((uint64_t) w.tok_count * long_read.rb_row_bytes <= long_read.host_budget_bytes);
+    // A previous two-chunk window may not become a singleton during rebalance.
+    long_read.chunk_lens.assign(9, 4096);
+    long_read.host_budget_bytes = 128ull << 20;
+    CHECK(!plan_resident_grouped(long_read).use_grouped);
     return 0;
 }
 
