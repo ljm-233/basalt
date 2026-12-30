@@ -1,6 +1,7 @@
 // src/program/serve/session_pool.cpp - the session server over a KV pool: a conversation's cells leaving VRAM and coming
 // back, the yields, and the memory replies.
 #include "idle_yield_policy.hpp"
+#include "basalt/core/diag.hpp"
 #include "session_runtime.hpp"
 #include "restore_failure.hpp"
 
@@ -45,9 +46,13 @@ basalt::model::Result SessionRuntime::restore_running_from(const basalt::core::C
 /// and VRAM tiers are sized so they plan beside them.  False when the device or the asked pool fails the load.
 bool SessionRuntime::reserve_checkpoints() {
     if (o.prompt_cache <= 0) return true;
+    const bool exact = basalt::core::diagnostics().exp.count("checkpoint_pool_lazy") != 0;
     const size_t bytes = session().running_bytes();
     check_bytes = bytes;
-    if (bytes == 0) return true;
+    if (bytes == 0) {
+        if (exact) basalt::log::error("basalt serve", "exact checkpoint pool requires a nonempty running state");
+        return !exact;
+    }
     const size_t asked = basalt::program::conv_cache::pool_checkpoints((uint64_t) o.checkpoint_pool_mib << 20, bytes,
                                                                        o.prompt_cache, o.batch);
     check_pool = asked;
@@ -60,7 +65,16 @@ bool SessionRuntime::reserve_checkpoints() {
     // The blocks a model's load reserved before its RAM tiers read the free memory (the solo chain's, so a RAM copy
     // plans beside them) are the pool's first; the rest take what the load left: the host RAM that exists, less what
     // a request and a deferred save still need after it.
-    const size_t held = basalt::core::CheckpointBytes::allocator_type::reserved_states(bytes);
+    using Pool = basalt::core::CheckpointBytes::allocator_type;
+    const auto plan = Pool::exact_accounting();
+    const size_t free_states = Pool::reserved_states(bytes);
+    if (exact && (plan.block_bytes != bytes || !plan.blocks || plan.lazy != (basalt::core::exp_flag("checkpoint_pool_lazy") == 1) ||
+                  plan.quarantined_bytes || Pool::logical_reserved_bytes() != plan.blocks * bytes ||
+                  free_states + Pool::deferred_bytes() / bytes != plan.blocks)) {
+        basalt::log::error("basalt serve", "exact checkpoint reservation does not match %zu-byte running state", bytes);
+        return false;
+    }
+    const size_t held = exact ? plan.blocks : free_states;
     bool known = false;
     const uint64_t reserve_ram = basalt::platform::ram_reserve();
     basalt::platform::HostMemory hm;
@@ -70,7 +84,10 @@ bool SessionRuntime::reserve_checkpoints() {
     if (have_hm) known = true;
     const uint64_t eff_reserve = have_hm ? basalt::platform::effective_ram_reserve(hm, reserve_ram, true) : reserve_ram;
     const uint64_t free_ram = have_hm ? hm.pinnable : (known ? budget + reserve_ram : 0);
-    const uint64_t headroom = basalt::platform::kRamHardFloor + basalt::core::CheckpointDeferral::kBounceBytes;
+    // A deferred initial reservation has not yet consumed the available-RAM reading. Charge it here once,
+    // just as if the original eager reserve had allocated it before the resident expert tier was loaded.
+    const uint64_t headroom = basalt::platform::kRamHardFloor + basalt::core::CheckpointDeferral::kBounceBytes +
+                              Pool::deferred_bytes();
     size_t pool = asked;
     if (known) {
         const uint64_t allowed = budget > headroom ? budget - headroom : 0;
@@ -85,14 +102,27 @@ bool SessionRuntime::reserve_checkpoints() {
                            (unsigned long long) (free_ram >> 20), (double) bytes / 1048576.0,
                            (unsigned long long) (eff_reserve >> 20), (long long) o.checkpoint_pool_mib,
                            hm.commit_short() ? basalt::platform::commit_headroom_note().c_str() : "");
+        if (exact) return false;
         check_pool = 0;
         check_bytes = 0;
     } else if (pool + 1 > held &&
-               !basalt::core::CheckpointBytes::allocator_type::reserve(bytes, pool + 1 - held, &basalt::core::kCheckpointPin)) {
+               !(exact ? Pool::reserve_exact(bytes, pool + 1 - held, &basalt::core::kCheckpointPin,
+                                             plan.lazy, basalt::core::checkpoint_ram_room)
+                        : Pool::reserve(bytes, pool + 1 - held, &basalt::core::kCheckpointPin))) {
         basalt::log::warn("basalt serve", "checkpoint blocks not reserved: out of host memory");
+        if (exact) return false;
     } else {
         check_pool = pool;
-        pinned = basalt::core::CheckpointBytes::allocator_type::locked_bytes();
+        if (exact && (Pool::exact_accounting().blocks != pool + 1 ||
+                      Pool::logical_reserved_bytes() != bytes * (pool + 1))) {
+            basalt::log::error("basalt serve", "exact checkpoint reservation does not match pool + one save");
+            return false;
+        }
+        pinned = Pool::locked_bytes();
+        if (exact)
+            basalt::log::info("basalt serve", "checkpoint pool accounting: %zu blocks of %zu bytes (%zu logical bytes, "
+                              "%zu committed bytes, %zu page-locked bytes)",
+                              pool + 1, bytes, Pool::logical_reserved_bytes(), Pool::reserved_bytes(), Pool::locked_bytes());
         basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB pool page-locked",
                           check_pool, (double) bytes / 1048576.0, (double) pinned / 1048576.0);
         if (basalt::program::conv_cache::pool_only_fits_roots(check_pool, o.batch))

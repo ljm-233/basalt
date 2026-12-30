@@ -355,6 +355,19 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                            "A3B NVFP4 disk serve with a streamed context");
         return 2;
     }
+    const double checkpoint_lazy = basalt::core::exp_flag("checkpoint_pool_lazy");
+    if (exact_checkpoint_experiment() &&
+        ((checkpoint_lazy != 0 && checkpoint_lazy != 1) || !o.serve || !no_spec || !a3b_pack || dense_pack || o.kv != "nvfp4" || o.kv_disk.empty() || o.kv_resident <= 0 ||
+         o.gpus.mode != basalt::program::GpuMode::One || o.gpus.cards.size() != 1 || o.max_running != 1 || o.batch > 1 ||
+         o.prompt_cache <= 0 || o.expert_cache <= 0 || o.adapt_every != 0 || o.vram_elastic || o.kv_floor != 0 ||
+         !o.resident_cpu_experts || !o.resident_budget_given || o.resident_budget == 0 || o.resident_soft ||
+         !o.prefill_given || o.prefill_auto || o.prefill_chunk <= 0 || o.vision || !o.adapters.empty() ||
+         o.late_edit_checkpoint || o.diag_batch_check || o.graph_only || o.gpu_only_full || o.gpu_stages)) {
+        basalt::log::error("basalt generate", "exact checkpoint experiment (checkpoint_pool_lazy=0 or 1) requires single-card NVFP4 disk serve, "
+                           "no drafts/adaptation/vision/adapters/elastic pools, fixed cache, resident budget and prefill "
+                           "(omit --resident-experts; --resident-budget-gib already enables it without soft fallback)");
+        return 2;
+    }
     const bool pooled_vmm = basalt::core::exp_flag("kv_disk_pooled_vmm") == 1;
     const bool pooled_adapt = basalt::core::exp_flag("kv_disk_pooled_vmm_adapt") == 1;
     if (pooled_adapt && (!pooled_vmm || o.adapt_every != 3 || o.adapt_swaps != 48 || o.adapt_decay != 0.98f)) {

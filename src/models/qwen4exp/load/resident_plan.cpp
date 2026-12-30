@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "context.hpp"
@@ -184,6 +185,10 @@ int resident_plan(Context& context) {
             uint64_t bytes = 0;   // a checkpoint: the whole running state (every stage / TP rank plus head)
             std::vector<uint64_t> parts;
             checkpoint_parts(g, ss, stages, context.tp != nullptr && context.tp->active ? &context.tp->ss : nullptr, bytes, parts);
+            const bool exact = exact_checkpoint_experiment();
+            const bool lazy = basalt::core::exp_flag("checkpoint_pool_lazy") == 1;
+            if (exact && (ss.kv_disk == nullptr || !stages.empty() || (context.tp && context.tp->active)))
+                return fatal_start_error("exact checkpoint pool: single-card disk KV backing was not created");
             const CheckpointBlocks cb = checkpoint_blocks(bytes, parts, (uint64_t) o.checkpoint_pool_mib << 20,
                                                           o.prompt_cache, 0);
             if (cb.pool == 0)
@@ -192,8 +197,15 @@ int resident_plan(Context& context) {
                                          std::to_string((bytes + (1u << 20) - 1) >> 20) +
                                          " MiB each): raise it, or turn checkpoints off with --prompt-cache 0");
             // each session's part, and the one a save fills before the least recently used leaves
-            for (size_t i = 0; ok && i < parts.size(); ++i)
-                ok = basalt::core::CheckpointBytes::allocator_type::reserve(parts[i], cb.keep, &basalt::core::kCheckpointPin);
+            using Pool = basalt::core::CheckpointBytes::allocator_type;
+            if (exact) {
+                if (parts.size() != 1 || bytes < Pool::kMinBytes || parts[0] != bytes)
+                    return fatal_start_error("exact checkpoint pool: invalid running-state reservation size");
+                ok = Pool::reserve_exact(bytes, cb.keep, &basalt::core::kCheckpointPin, lazy, basalt::core::checkpoint_ram_room);
+            } else {
+                for (size_t i = 0; ok && i < parts.size(); ++i)
+                    ok = Pool::reserve(parts[i], cb.keep, &basalt::core::kCheckpointPin);
+            }
         }
         if (!ok) return fatal_start_error("out of host memory for the prompt path's and the checkpoints' buffers");
     }
@@ -282,9 +294,11 @@ int resident_plan(Context& context) {
         in.extra_full = skip_uma_resident ? 0 : lent_bytes + spares_full;
         in.extra_peer_excl = skip_uma_resident ? 0 : lent_bytes + spares_excl;
         const uint64_t ram_res = basalt::platform::ram_reserve();
+        // Do not spend not-yet-materialized checkpoint memory on expert placement.
         const uint64_t headroom =
             std::max(o.resident_headroom, basalt::core::plan_reserve(ram_res)) +
-            basalt::core::pin_tracking_bytes(basalt::core::host_plan_bytes());
+            basalt::core::pin_tracking_bytes(basalt::core::host_plan_bytes()) +
+            basalt::core::CheckpointBytes::allocator_type::deferred_bytes();
         const uint64_t extra = headroom > ram_res ? headroom - ram_res : 0;
         const uint64_t room = have_hm
             ? basalt::core::ram_tier_room(plan_hm, ram_res, o.resident_pin, extra)

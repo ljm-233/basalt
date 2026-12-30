@@ -24,6 +24,8 @@ namespace basalt::core {
 /// Page-locks pooled checkpoint blocks: pass it to `CheckpointBytes::allocator_type::reserve`.  A lock is refused (the
 /// block stays ordinary memory) when the driver's registration allowance cannot take it.
 extern const HostPin kCheckpointPin;
+/// Available pinnable RAM above the existing serve reserve and checkpoint headroom (0 if unknown).
+uint64_t checkpoint_ram_room();
 
 /// Whether the host range is page-locked.
 bool host_range_pinned(const void* p);

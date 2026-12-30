@@ -92,6 +92,10 @@ size_t conversation_checkpoint_bytes(const ModelGeometry& g, int64_t layer_lo, i
 /// A server's running state carries a head before these parts: the PLE hash's last tokens and the pictures it names.
 inline constexpr int kRunningMaxImages = 4096;
 inline constexpr size_t kRunningHeadBytes = 3 * sizeof(int32_t) + (size_t) kRunningMaxImages * 4 * sizeof(int32_t);
+/// A whole single-card running-state checkpoint, without rounding away its head or QSA/Ple state.
+inline size_t running_checkpoint_bytes(size_t state) {
+    return state && state <= SIZE_MAX - kRunningHeadBytes ? state + kRunningHeadBytes : 0;
+}
 /// The same save with the host copy off the caller's critical path (basalt/core/checkpoint_transfer.hpp): the checkpoint's
 /// bytes are valid only once the deferral has finished.  Without a deferral buffer it is a plain save.
 bool conversation_checkpoint_save_deferred(CheckpointDeferral& deferral, ConversationCheckpoint& checkpoint,

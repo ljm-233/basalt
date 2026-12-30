@@ -27,8 +27,14 @@ bool lock_block(void* p, size_t bytes) {
     return false;
 }
 
+bool unlock_block_checked(void* p) {
+    if (cudaHostUnregister(p) == cudaSuccess) return true;
+    (void) cudaGetLastError();
+    return false;
+}
+
 void unlock_block(void* p) {
-    if (cudaHostUnregister(p) != cudaSuccess) cudaGetLastError();
+    (void) unlock_block_checked(p);
 }
 
 bool fail(std::string& error, const char* what, cudaError_t status) {
@@ -162,7 +168,14 @@ bool validate_segments(const std::vector<Segment>& segments, std::string& error)
 
 }  // namespace
 
-const HostPin kCheckpointPin = {lock_block, unlock_block};
+const HostPin kCheckpointPin = {lock_block, unlock_block, unlock_block_checked};
+
+uint64_t checkpoint_ram_room() {
+    bool known = false;
+    const uint64_t usable = platform::ram_budget(&known);
+    const uint64_t floor = platform::kRamHardFloor + CheckpointDeferral::kBounceBytes;
+    return known && usable > floor ? usable - floor : 0;
+}
 
 bool host_range_pinned(const void* p) {
     cudaPointerAttributes a{};
