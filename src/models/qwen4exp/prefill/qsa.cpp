@@ -19,6 +19,7 @@
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -382,6 +383,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         if (rows > m.sel_batch) {
             sel_win = std::min<int64_t>(rows, 4096);
             sel_stride = cols;
+        } else if (!tp_check && cols < sel_stride) {
+            sel_stride = cols;
         }
     }
     for (int64_t t0 = 0; t0 < T; t0 += sel_win) {
@@ -393,7 +396,20 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         if (bf_ready && active > 16384 && IDXQ == 512 && IDXD == 128 && !tp_check &&
             basalt::kernels::qsa_prompt_stream(st.idx_pooled, st.idx_pooled_stride, m.q_idx + t0 * IDXQ, steps0,
                                                 m.steps_host.data() + t0 * basalt::kernels::kStepCount, nb, sel_stride, m.cap,
-                                                s, m.sel_scores, m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs)) continue;
+                                                s, m.sel_scores, m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs)) {
+            static const bool receipt = basalt::core::exp_flag("qsa_stream_receipt") == 1;
+            if (receipt) {
+                // Report the first actual accepted call per depth band and residency mode. No tensor values or IDs.
+                const unsigned band = active > 131072 ? 3u : active > 65536 ? 2u : active > 32768 ? 1u : 0u;
+                const unsigned bit = 1u << (band + (ss.kv_disk ? 4u : 0u));
+                static std::atomic<unsigned> seen{0};
+                if (!(seen.fetch_or(bit, std::memory_order_relaxed) & bit))
+                    basalt::log::info("basalt prefill", "QSA stream receipt: active_blocks=%lld rows=%lld pitch=%lld key_stride=%lld disk=%d",
+                                      (long long) active, (long long) nb, (long long) sel_stride,
+                                      (long long) st.idx_pooled_stride, ss.kv_disk ? 1 : 0);
+            }
+            continue;
+        }
         // the scores in BF16 MMA (NInfer's indexer scorer); a card without tensor cores keeps the FP32 scorers
         const bool bf_call = basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
                                                                     steps0, nb, sel_stride, s, m.sel_scores, m.cs,

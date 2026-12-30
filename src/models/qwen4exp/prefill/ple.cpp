@@ -8,9 +8,11 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <exception>
 #include <string>
@@ -67,7 +69,17 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
                                          m.ple_emb_host[buf] + a * N, pe);
     };
     constexpr int64_t kPerThread = 2048;
-    const int nt = (int) std::clamp<int64_t>(T / kPerThread, 1, 8);
+    const int split = (int) std::clamp<int64_t>(T / kPerThread, 1, 8);
+    // Direct PLE tickets deduplicate physical pages within one request. Keep mapped paths, row hashing,
+    // cache ownership, prefetch scheduling, and the original behavior when disabled.
+    static const bool chunk_dedup = basalt::core::exp_flag("ple_chunk_dedup") == 1;
+    const bool one_ticket = chunk_dedup && split > 1 && ss.ple.table->mode() == basalt::kernels::PleIo::Direct;
+    const int nt = one_ticket ? 1 : split;
+    if (one_ticket) {
+        static std::atomic<bool> announced{false};
+        if (!announced.exchange(true, std::memory_order_relaxed))
+            basalt::log::info("basalt prefill", "PLE chunk dedup: direct whole-chunk gather active");
+    }
     bool ok = true;
     if (nt == 1) {
         ok = part(0, T, e);
@@ -81,6 +93,12 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
         if (!ok)
             for (const std::string& x : errs)
                 if (!x.empty()) { e = x; break; }
+    }
+    static const bool chunk_receipt = basalt::core::exp_flag("ple_chunk_receipt") == 1;
+    if (chunk_receipt && ok && ss.ple.table->mode() == basalt::kernels::PleIo::Direct) {
+        const auto io = ss.ple.table->io_report();
+        basalt::log::info("basalt prefill", "PLE chunk receipt: offset=%lld tokens=%lld tickets=%d %s",
+                          (long long) c0, (long long) T, nt, io.c_str());
     }
     if (m.tp_sync != nullptr && m.tp_ple != nullptr && m.tp_sync->rank == 0) {
         TpPleShare& sh = *m.tp_ple;

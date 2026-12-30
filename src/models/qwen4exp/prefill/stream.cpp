@@ -1,4 +1,5 @@
 #include "run.hpp"
+#include "mmq_gpu_timeline.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
@@ -52,12 +53,18 @@ bool Prefill::Run::Chunk::record_used(int sl, cudaStream_t stream) {
 }
 
 bool Prefill::Run::Chunk::stage(int sl, const StreamEntry& en, size_t bytes, bool skip, std::string& error) {
+    auto* const sample = MmqGpuTimeline::copy_sample;
     const auto copy_checked = [&](cudaError_t status, const char* operation) {
         if (status != cudaSuccess && m.stager) m.stager->note_copy_error(m.copy, status);
         return checked(status, operation, error);
     };
+    if (sample) {
+        sample->slot_reuse = m.stage_live[sl];
+        if (!MmqGpuTimeline::mark(*sample, MmqGpuTimeline::CopyOpen, m.copy, error)) return false;
+    }
     if (m.stage_live[sl] &&
         !copy_checked(cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0), "slot wait")) return false;
+    if (sample && !MmqGpuTimeline::mark(*sample, MmqGpuTimeline::CopyReady, m.copy, error)) return false;
     if (!skip) {
         uint8_t* dst = m.stage_dev[sl];
         if (en.pdev) {
@@ -75,6 +82,7 @@ bool Prefill::Run::Chunk::stage(int sl, const StreamEntry& en, size_t bytes, boo
     // Even a skipped copy must preserve the ring dependency.
     if (!copy_checked(cudaEventRecord(m.copied[sl], m.copy), "copy event")) return false;
     m.stage_live[sl] = true;
+    if (sample && !MmqGpuTimeline::mark(*sample, MmqGpuTimeline::Copy, m.copy, error)) return false;
     return true;
 }
 
