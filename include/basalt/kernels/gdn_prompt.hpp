@@ -39,7 +39,7 @@ void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, cons
                          const float* beta, const uint16_t* z, const float* gamma, float eps, void* work, void* y, int64_t T,
                          void* stream, GdnGate act, uint8_t* y8, float* y8_scale, uint16_t* yn16 = nullptr,
                          float* rowmax = nullptr, int v_heads = 48, int8_t* yq = nullptr, float* yq_scale = nullptr,
-                         uint16_t* yh = nullptr);
+                         uint16_t* yh = nullptr, bool allow_discrete_slice = false);
 
 /// TP=2: while set (this thread), the int8 norm's per-token scale is the amax over both ranks' heads
 /// (each rank's half of a row quantized with the full row's scale, the one card's codes): the norm runs once for each

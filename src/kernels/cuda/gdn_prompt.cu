@@ -7,6 +7,8 @@
 // Adapted from Infernix (Ian Ranson and contributors), src/ops/linear_attention/gated_delta_net/chunked/,
 // Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "basalt/kernels/gdn_prompt.hpp"
+#include "basalt/kernels/gdn_slice_policy.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/prefill/i8_rows.cuh"
 
 #include <cuda_bf16.h>
@@ -742,7 +744,8 @@ template <class In, int HK, int HV>
 void recurrence_impl(float* state, float* history, const In* qkv, const float* conv_w, const float* gate,
                      const float* beta, const In* z, const float* gamma, float eps, void* work, __nv_bfloat16* y, uint16_t* y16,
                      int64_t T, void* stream, GdnGate act, float* yn, uint8_t* y8, float* y8_scale,
-                     uint16_t* yn16 = nullptr, float* rowmax = nullptr, int8_t* yq = nullptr, float* yq_scale = nullptr) {
+                     uint16_t* yn16 = nullptr, float* rowmax = nullptr, int8_t* yq = nullptr, float* yq_scale = nullptr,
+                     bool allow_discrete_slice = false) {
     if (T > 0) {
         constexpr int C = conv_channels<HK, HV>();
         constexpr unsigned NT = kNormWarps * 32;
@@ -750,7 +753,7 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
         static std::atomic<int> sms[64];
         static std::atomic<int> l2_bytes[64];
         int dev = 0;
-        cudaGetDevice(&dev);
+        const bool have_device = cudaGetDevice(&dev) == cudaSuccess;
         if (dev < 0 || dev >= 64) { basalt::log::error("basalt", "gdn_recurrence: device %d out of range", dev); std::abort(); }
         int n = sms[dev].load(std::memory_order_relaxed);
         int l2 = l2_bytes[dev].load(std::memory_order_relaxed);
@@ -765,15 +768,27 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
         // gdn_prepare_kernel (4 blocks/SM) when within range so no partial tail wave stalls prepare.
         const int64_t bytes_per_chunk =
             (int64_t) HK * sizeof(QkChunk) + (int64_t) HV * sizeof(Control) + (int64_t) CK * HV * S * sizeof(__nv_bfloat16);
-        int64_t slice_chunks = l2 > 0 ? ((int64_t) l2 * 3 / 10) / bytes_per_chunk : 24;
-        const int64_t prep_wave = (int64_t) 4 * n / HK;
-        if (prep_wave > 0 && slice_chunks >= prep_wave)
-            slice_chunks = (slice_chunks / prep_wave) * prep_wave;
-        if (slice_chunks < 8) slice_chunks = 8;
-        if (slice_chunks > kMaxSliceChunks) slice_chunks = kMaxSliceChunks;
+        const bool tp_norm = yq && g_amax_hook != nullptr;
+        bool discrete = false;
+        if constexpr (std::is_same_v<In, __nv_bfloat16> && HK == 16 && HV == 32) {
+            if (allow_discrete_slice && have_device && !tp_norm && g_amax_hook == nullptr && (yq || y8 || yn16 || y16) &&
+                basalt::core::exp_flag("gdn_discrete_slice", 0) == 1.0 && n > 0) {
+                // Never treat a failed query as a confirmed discrete GPU. Unknown keeps the old slice.
+                static std::atomic<int> kind[64];
+                int k = kind[dev].load(std::memory_order_acquire);
+                if (!k) {
+                    int integrated = 0;
+                    if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess) {
+                        k = integrated ? -1 : 1;
+                        kind[dev].store(k, std::memory_order_release);
+                    }
+                }
+                discrete = k > 0;
+            }
+        }
+        const int64_t slice_chunks = gdn_slice_chunks(l2, bytes_per_chunk, n, HK, kMaxSliceChunks, discrete);
         const int64_t slice_step = slice_chunks * CK;
         const int stripe = pick_stripe(HV, n, sizeof(In) == 2);
-        const bool tp_norm = yq && g_amax_hook != nullptr;
         // On the BF16 entry point without a TP hook, callers consume only the closing norm output (y8/yq/yn16/yh), not
         // raw y; reusing y[0..slice_T) across slices keeps the intermediate y tile in L2 and avoids DRAM writebacks.
         const bool reuse_y = std::is_same_v<In, __nv_bfloat16> && !tp_norm && (yq || y8 || yn16 || y16);
@@ -859,7 +874,7 @@ void gdn_recurrence(float* state, float* history, const float* qkv, const float*
 void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, const float* conv_w, const float* gate,
                          const float* beta, const uint16_t* z, const float* gamma, float eps, void* work, void* y, int64_t T,
                          void* stream, GdnGate act, uint8_t* y8, float* y8_scale, uint16_t* yn16, float* rowmax, int v_heads,
-                         int8_t* yq, float* yq_scale, uint16_t* yh) {
+                         int8_t* yq, float* yq_scale, uint16_t* yh, bool allow_discrete_slice) {
     const auto* qb = reinterpret_cast<const __nv_bfloat16*>(qkv);
     const auto* zb = reinterpret_cast<const __nv_bfloat16*>(z);
     if (v_heads == 16)
@@ -867,7 +882,7 @@ void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, cons
                                               nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
     else if (v_heads == 32)
         recurrence_impl<__nv_bfloat16, 16, 32>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,
-                                               nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
+                                               nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale, allow_discrete_slice);
     else if (v_heads == 64)
         recurrence_impl<__nv_bfloat16, 16, 64>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,
                                                nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);

@@ -39,6 +39,10 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs, (int) HV);
     const basalt::kernels::GdnGate act = g.gdn_gate_silu ? basalt::kernels::GdnGate::Silu : basalt::kernels::GdnGate::Sigmoid;
     const int64_t K = HV * g.ssm_state_size;
+    const bool allow_discrete_slice = g.n_layers == 40 && g.n_expert == 256 &&
+                                      m.tp_sync == nullptr && run.LB == 0 && run.LE == g.n_layers &&
+                                      owner.next_ == nullptr && !m.pp && m.ring_peer == nullptr &&
+                                      m.remote_res == nullptr && m.remote_dev < 0;
     if (!g.native_dense) {
         // the norm writes ssm_out's int8 activations into the bound plane; under TP each token's scale is the full
         // row's (both ranks' heads), and the product's FP32 partial goes to the all-reduce
@@ -53,14 +57,14 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
         }
         gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
                             m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, (int8_t*) plane,
-                            i8::plane_scales(plane, T, K), adapted(l, Proj::Out) ? m.yn : nullptr);
+                            i8::plane_scales(plane, T, K), adapted(l, Proj::Out) ? m.yn : nullptr, allow_discrete_slice);
         if (m.tp_sync != nullptr) basalt::kernels::gdn_row_amax_hook(nullptr);
         if (!defer_output(wo) && !dense_proj(m.gemm, false, v, nullptr, T, {{"ssm_out.weight", wo, out_rows()}}, err, out_epi()))
             return false;
     } else {
         // native GGUF blocks: the norm's BF16 rows as the FP16 rows of the dequantized product
         gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
-                            m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, nullptr, nullptr, m.yn);
+                            m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, nullptr, nullptr, m.yn, allow_discrete_slice);
         if (!dense_proj(m.gemm, true, v, m.yn, T, {{"ssm_out.weight", wo, out_rows()}}, err, out_epi()))
             return false;
     }

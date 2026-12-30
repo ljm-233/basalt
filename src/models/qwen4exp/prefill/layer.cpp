@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/dflash2_tap.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
@@ -26,10 +27,24 @@ static bool hc_read_ok(const core::WeightRef* wn, const core::WeightRef* wi, con
     return false;
 }
 
-static int64_t hc_slice_tokens(int64_t D, int64_t LR, bool bf) {
+static int64_t hc_slice_tokens(int64_t D, int64_t LR, bool bf, bool discrete_opt_in) {
     static std::atomic<int> l2_bytes[64];
     int dev = 0;
-    cudaGetDevice(&dev);
+    const bool have_device = cudaGetDevice(&dev) == cudaSuccess;
+    // A separate cache leaves the old L2 policy untouched when the experiment is off.
+    if (discrete_opt_in && have_device && dev >= 0 && dev < 64) {
+        static std::atomic<int> kind[64]; // 0 unknown, -1 integrated, 1 discrete
+        int k = kind[dev].load(std::memory_order_acquire);
+        if (!k) {
+            int integrated = -1;
+            if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess &&
+                (integrated == 0 || integrated == 1)) {
+                k = integrated == 0 ? 1 : -1;
+                kind[dev].store(k, std::memory_order_release);
+            }
+        }
+        if (k == 1) return 3072;
+    }
     int l2 = 0;
     if (dev >= 0 && dev < 64) {
         l2 = l2_bytes[dev].load(std::memory_order_relaxed);
@@ -90,6 +105,11 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;
     const bool block_input = owner.df_taps_ != nullptr && !owner.df_hc_mean_;   // what the block drafter's taps read
+    static const bool hc_discrete_exp = core::exp_flag("hc_discrete_slice", 0) == 1.0;
+    const bool hc_discrete_ok = hc_discrete_exp && g.n_layers == 40 && g.n_expert == 256 &&
+        m.tp_sync == nullptr && run.LB == 0 && run.LE == g.n_layers &&
+        owner.next_ == nullptr && !m.pp && m.ring_peer == nullptr &&
+        m.remote_res == nullptr && m.remote_dev < 0;
     for (int half = 0; half < 2; ++half) {
         // ---- the hyper-connection read of this half
         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -132,7 +152,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                 err = "prefill: " + r_su + " is not a resident BF16 tensor of the hc shape";
                 return false;
             }
-            const int64_t step = hc_read_step(T, hc_slice_tokens(D, LR, rbf), rbf, r_write && r_cb.Dm != nullptr, LR, g.n_expert);
+            const bool deferred = r_write && r_cb.Dm != nullptr;
+            // Do not change the slice size while a deferred MoE result aliases the HC scratch.
+            const int64_t step = hc_read_step(T, hc_slice_tokens(D, LR, rbf, hc_discrete_ok && !deferred),
+                                              rbf, deferred, LR, g.n_expert);
             uint8_t* const plane = (uint8_t*) m.gemm.i8_plane();
             for (int64_t r = 0; r < T; r += step) {
                 int64_t nr = std::min<int64_t>(step, T - r);
