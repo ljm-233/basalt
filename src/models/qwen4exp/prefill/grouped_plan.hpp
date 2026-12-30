@@ -6,6 +6,12 @@
 
 namespace basalt::prefill::detail {
 
+// A cap limits extra pools, never the primary stage. Zero preserves the allocator's full range.
+inline int64_t disk_group_extra_limit(int64_t total_qsa, int64_t cap) {
+    const int64_t width = cap == 0 ? total_qsa : std::min(total_qsa, cap);
+    return width > 0 ? width - 1 : 0;
+}
+
 /// One layer group spanning one or more consecutive QSA layers (or trailing GDN layers after the last QSA layer).
 struct LayerGroup {
     int64_t lb = 0;         ///< inclusive start layer

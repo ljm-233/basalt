@@ -108,8 +108,18 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
             at = end + 1;
             const size_t eq = kv.find('=');
             if (eq == std::string::npos || eq == 0) { basalt::log::error("basalt generate", "--exp needs NAME=VALUE"); { code = 2; return true; } }
-            if (kv.substr(0, eq) == "dmtp_case") diag.exp_case = kv.substr(eq + 1);   // a path, not a number
-            else diag.exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
+            const std::string key = kv.substr(0, eq);
+            if (key == "dmtp_case") diag.exp_case = kv.substr(eq + 1);   // a path, not a number
+            else if (key == "disk_group_qsa_cap" || key == "disk_group_io") {
+                model::FlagValue n;
+                if (!model::read_number(key.c_str(), kv.c_str() + eq + 1, model::FlagKind::Int, n, code)) return true;
+                if (n.number < 0 || (key == "disk_group_io" && n.number > 1)) {
+                    basalt::log::error("basalt generate", "disk_group_qsa_cap must be nonnegative, disk_group_io 0 or 1");
+                    code = 2;
+                    return true;
+                }
+                diag.exp[key] = (double) n.number;
+            } else diag.exp[key] = std::atof(kv.c_str() + eq + 1);
         }
         break;
     }
