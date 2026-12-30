@@ -6,8 +6,13 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/region_copy.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/process.hpp"
 
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cstring>
+#include <thread>
 #include <limits>
 
 namespace basalt::core {
@@ -29,6 +34,82 @@ void unlock_block(void* p) {
 bool fail(std::string& error, const char* what, cudaError_t status) {
     error = std::string("checkpoint transfer ") + what + ": " + cudaGetErrorString(status);
     return false;
+}
+
+// One process-lifetime host-only timer, shared by exceptional recovery and ordinary event waits.
+// No driver calls, logging locks, or allocation after arming. An expired slot wins a CAS against disarm.
+class CheckpointWaitMonitor {
+    using Tick = int64_t;
+    static Tick now() noexcept {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    std::array<std::atomic<Tick>, 32> slots_{};
+    std::atomic<uint64_t> wake_{0};
+    void loop() noexcept {
+        for (;;) {
+            const auto seen = wake_.load(std::memory_order_acquire);
+            bool active = false;
+            const Tick time = now();
+            for (auto& slot : slots_) {
+                Tick deadline = slot.load(std::memory_order_acquire);
+                if (deadline <= 0) continue;
+                active = true;
+                if (time >= deadline && slot.compare_exchange_strong(deadline, -1,
+                        std::memory_order_acq_rel)) platform::hard_exit(1);
+            }
+            if (active) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            else wake_.wait(seen, std::memory_order_acquire);
+        }
+    }
+    CheckpointWaitMonitor() { std::thread([this] { loop(); }).detach(); }
+public:
+    static CheckpointWaitMonitor& get() {
+        // The engine can still own checkpoints during static shutdown; never tear this timer down first.
+        static auto* monitor = new CheckpointWaitMonitor;
+        return *monitor;
+    }
+    int arm(std::chrono::seconds limit) noexcept {
+        const Tick deadline = now() + std::chrono::duration_cast<std::chrono::nanoseconds>(limit).count();
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            Tick empty = 0;
+            if (!slots_[i].compare_exchange_strong(empty, deadline, std::memory_order_acq_rel)) continue;
+            wake_.fetch_add(1, std::memory_order_release);
+            wake_.notify_one();
+            return (int) i;
+        }
+        platform::hard_exit(1);   // cannot guarantee an already active transfer's owner
+    }
+    void disarm(int i) noexcept {
+        Tick deadline = slots_[(size_t) i].load(std::memory_order_acquire);
+        if (deadline <= 0 || !slots_[(size_t) i].compare_exchange_strong(
+                deadline, 0, std::memory_order_acq_rel)) platform::hard_exit(1);
+    }
+};
+
+class CheckpointWait {
+    CheckpointWaitMonitor* monitor_;
+    int slot_;
+public:
+    explicit CheckpointWait(std::chrono::seconds limit) noexcept {
+        try { monitor_ = &CheckpointWaitMonitor::get(); slot_ = monitor_->arm(limit); }
+        catch (...) { platform::hard_exit(1); }
+    }
+    ~CheckpointWait() { monitor_->disarm(slot_); }
+    CheckpointWait(const CheckpointWait&) = delete;
+    CheckpointWait& operator=(const CheckpointWait&) = delete;
+};
+
+// Recovery cannot return or free owners while a possibly submitted copy is unconfirmed.
+void drain_or_stop(int device, cudaStream_t first, bool have_second = false,
+                   cudaStream_t second = nullptr) noexcept {
+    CheckpointWait recovery(std::chrono::seconds(5));
+    int current = -1;
+    if (device < 0 || cudaGetDevice(&current) != cudaSuccess || current != device)
+        platform::hard_exit(1);
+    const bool a = cudaStreamSynchronize(first) == cudaSuccess;
+    const bool b = !have_second || first == second || cudaStreamSynchronize(second) == cudaSuccess;
+    if ((!a || !b) && cudaDeviceSynchronize() != cudaSuccess) platform::hard_exit(1);
 }
 
 template <typename Segment>
@@ -76,6 +157,8 @@ void map_copy_target(void* host, size_t bytes) {
 
 bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t stream, std::string& error) {
     if (!validate_segments(segments, error)) return false;
+    int device = -1;
+    if (const auto e = cudaGetDevice(&device); e != cudaSuccess) return fail(error, "select copy device", e);
     bool queued = false;
     for (const SaveSegment& s : segments) {
         map_copy_target(s.host, s.bytes());
@@ -83,7 +166,7 @@ bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t 
         for (const DeviceRegion& r : s.regions) {
             if (r.bytes == 0) continue;
             if (const cudaError_t e = cudaMemcpyAsync(s.host + at, r.dev, r.bytes, cudaMemcpyDeviceToHost, stream); e != cudaSuccess) {
-                if (queued) (void) cudaStreamSynchronize(stream);
+                drain_or_stop(device, stream);
                 return fail(error, "copy out", e);
             }
             queued = true;
@@ -91,19 +174,24 @@ bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t 
         }
     }
     if (queued)
-        if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(error, "synchronize", e);
+        if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) {
+            drain_or_stop(device, stream);
+            return fail(error, "synchronize", e);
+        }
     return true;
 }
 
 bool checkpoint_copy_in(const std::vector<RestoreSegment>& segments, cudaStream_t stream, std::string& error) {
     if (!validate_segments(segments, error)) return false;
+    int device = -1;
+    if (const auto e = cudaGetDevice(&device); e != cudaSuccess) return fail(error, "select copy device", e);
     bool queued = false;
     for (const RestoreSegment& s : segments) {
         size_t at = 0;
         for (const DeviceRegion& r : s.regions) {
             if (r.bytes == 0) continue;
             if (const cudaError_t e = cudaMemcpyAsync(r.dev, s.host + at, r.bytes, cudaMemcpyHostToDevice, stream); e != cudaSuccess) {
-                if (queued) (void) cudaStreamSynchronize(stream);
+                drain_or_stop(device, stream);
                 return fail(error, "copy in", e);
             }
             queued = true;
@@ -112,7 +200,10 @@ bool checkpoint_copy_in(const std::vector<RestoreSegment>& segments, cudaStream_
     }
     // the host bytes are free to move once the last copy has left them
     if (queued)
-        if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(error, "synchronize", e);
+        if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) {
+            drain_or_stop(device, stream);
+            return fail(error, "synchronize", e);
+        }
     return true;
 }
 
@@ -156,7 +247,11 @@ CheckpointDeferral::~CheckpointDeferral() { release(); }
 
 void CheckpointDeferral::release() {
     const OnDevice on(device_);
-    if (stream_) (void) cudaStreamSynchronize(stream_);
+    if (!on.ok()) {
+        if (dst_) platform::hard_exit(1);
+        return;   // no outstanding save; cannot release an allocation on an unverified device
+    }
+    if (dst_) drain_or_stop(device_, caller_, true, stream_);
     if (landed_) cudaEventDestroy(landed_);
     if (snapshot_) cudaEventDestroy(snapshot_);
     if (stream_) cudaStreamDestroy(stream_);
@@ -164,7 +259,7 @@ void CheckpointDeferral::release() {
     if (bounce_) cudaFreeHost(bounce_);
     spare_ = nullptr;
     bounce_ = nullptr;
-    stream_ = nullptr;
+    stream_ = caller_ = nullptr;
     snapshot_ = landed_ = nullptr;
     cap_ = 0;
     device_ = -1;
@@ -176,11 +271,12 @@ bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
     if (bytes <= cap_ || !bytes) return true;
     if (dst_ && !finish(error)) return false;
     release();
-    int dev = -1;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        (void) cudaGetLastError();
-        dev = -1;
+    if (stream_ || spare_ || bounce_ || snapshot_ || landed_) {
+        error = "checkpoint transfer: could not release the previous device allocation";
+        return false;
     }
+    int dev = -1;
+    if (const auto e = cudaGetDevice(&dev); e != cudaSuccess) return fail(error, "select reserve device", e);
     device_ = dev;
     cudaError_t e = cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking);
     if (e == cudaSuccess) e = cudaEventCreateWithFlags(&snapshot_, cudaEventDisableTiming);
@@ -219,31 +315,41 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
     }
     // host bytes the driver would stage itself make the copy wait for the host: more than the bounce buffer holds, and
     // the save is made at once instead
-    if (overflow || !spare_ || total > cap_ || !total || loose > kBounceBytes) return checkpoint_copy_out(segments, stream, error);
-    const OnDevice on(device_);
+    if (overflow || !spare_ || !key || total > cap_ || !total || loose > kBounceBytes)
+        return checkpoint_copy_out(segments, stream, error);
+    // No tail-vector growth after the first snapshot or deferred copy has been submitted.
+    tail_.clear();
+    tail_.reserve(segments.size());
+    // The caller stream belongs to the current device; never silently select a different one.
+    int current = -1;
+    if (const auto e = cudaGetDevice(&current); e != cudaSuccess) return fail(error, "select save device", e);
+    if (current != device_) {
+        error = "checkpoint transfer: save device mismatch";
+        return false;
+    }
     // snapshot: every region into the spare, in the stream's order, so work queued after this call cannot change it (a
     // launch per segment, not a copy per region)
     size_t at = 0;
-    bool d2d_queued = false;
     for (const SaveSegment& s : segments) {
         const size_t n = s.bytes();
         if (n == 0) continue;
         if (const cudaError_t e = regions_gather(s.regions, spare_ + at, stream); e != cudaSuccess) {
-            (void) cudaStreamSynchronize(stream);
+            drain_or_stop(device_, stream);
             return fail(error, "snapshot", e);
         }
-        d2d_queued = true;
         at += n;
     }
     cudaError_t e = cudaEventRecord(snapshot_, stream);
-    if (e == cudaSuccess) e = cudaStreamWaitEvent(stream_, snapshot_, 0);
     if (e != cudaSuccess) {
-        if (d2d_queued) (void) cudaStreamSynchronize(stream);
+        drain_or_stop(device_, stream);
+        return fail(error, "snapshot order", e);
+    }
+    if ((e = cudaStreamWaitEvent(stream_, snapshot_, 0)) != cudaSuccess) {
+        drain_or_stop(device_, stream, true, stream_);
         return fail(error, "snapshot order", e);
     }
     // one host copy per segment; a segment on ordinary memory goes through the bounce buffer and is copied on at finish()
     size_t from = 0, bounced = 0;
-    tail_.clear();
     for (const SaveSegment& s : segments) {
         const size_t n = s.bytes();
         if (n == 0) continue;
@@ -254,17 +360,18 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
             bounced += n;
         }
         if (e = cudaMemcpyAsync(to, spare_ + from, n, cudaMemcpyDeviceToHost, stream_); e != cudaSuccess) {
-            (void) cudaStreamSynchronize(stream_);
+            drain_or_stop(device_, stream, true, stream_);
             tail_.clear();
             return fail(error, "copy out", e);
         }
         from += n;
     }
     if (e = cudaEventRecord(landed_, stream_); e != cudaSuccess) {
-        (void) cudaStreamSynchronize(stream_);
+        drain_or_stop(device_, stream, true, stream_);
         tail_.clear();
         return fail(error, "copy out", e);
     }
+    caller_ = stream;
     dst_ = key;
     return true;
 }
@@ -283,7 +390,12 @@ bool CheckpointDeferral::restore(const std::vector<RestoreSegment>& segments, cu
         total += n;
     }
     if (overflow || !spare_ || total > cap_) return checkpoint_copy_in(segments, stream, error);
-    const OnDevice on(device_);
+    int current = -1;
+    if (const auto e = cudaGetDevice(&current); e != cudaSuccess) return fail(error, "select restore device", e);
+    if (current != device_) {
+        error = "checkpoint transfer: restore device mismatch";
+        return false;
+    }
     // one host copy a segment into the spare, then one launch spreads it over the regions
     size_t at = 0;
     bool queued = false;
@@ -291,30 +403,39 @@ bool CheckpointDeferral::restore(const std::vector<RestoreSegment>& segments, cu
         const size_t n = s.bytes();
         if (n == 0) continue;
         if (const cudaError_t e = cudaMemcpyAsync(spare_ + at, s.host, n, cudaMemcpyHostToDevice, stream); e != cudaSuccess) {
-            if (queued) (void) cudaStreamSynchronize(stream);
+            drain_or_stop(device_, stream);
             return fail(error, "copy in", e);
         }
         queued = true;
         if (const cudaError_t e = regions_scatter(s.regions, spare_ + at, stream); e != cudaSuccess) {
-            (void) cudaStreamSynchronize(stream);
+            drain_or_stop(device_, stream);
             return fail(error, "copy in", e);
         }
         at += n;
     }
     // the host bytes are free to move once the copy has left them
     if (queued)
-        if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(error, "synchronize", e);
+        if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) {
+            drain_or_stop(device_, stream);
+            return fail(error, "synchronize", e);
+        }
     return true;
 }
 
 bool CheckpointDeferral::finish(std::string& error) {
     if (!dst_) return true;
+    // Cover the first blocking driver call as well as error recovery. This is the ordinary
+    // engine watchdog's default timescale, not the much shorter recovery window.
+    CheckpointWait initial_wait(std::chrono::seconds(60));
     const OnDevice on(device_);
+    if (!on.ok()) platform::hard_exit(1);
     const cudaError_t c = cudaEventSynchronize(landed_);
+    if (c != cudaSuccess) drain_or_stop(device_, caller_, true, stream_);
     if (c == cudaSuccess)
         for (const Bounced& b : tail_) std::memcpy(b.host, b.bounce, b.bytes);
     tail_.clear();
     dst_ = nullptr;
+    caller_ = nullptr;
     if (c == cudaSuccess) return true;
     error = std::string("conversation checkpoint deferred copy: ") + cudaGetErrorString(c);
     return false;

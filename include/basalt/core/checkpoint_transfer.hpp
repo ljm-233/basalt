@@ -82,7 +82,7 @@ private:
     uint8_t* bounce_ = nullptr;
     size_t cap_ = 0;
     int device_ = -1;
-    cudaStream_t stream_ = nullptr;
+    cudaStream_t stream_ = nullptr, caller_ = nullptr;
     cudaEvent_t snapshot_ = nullptr, landed_ = nullptr;
     std::vector<Bounced> tail_;
     const void* dst_ = nullptr;

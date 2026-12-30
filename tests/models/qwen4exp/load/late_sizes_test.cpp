@@ -140,6 +140,13 @@ int main() {
         if (core::conversation_checkpoint_bytes(g, lo, hi) != core::conversation_checkpoint_bytes(s, g) ||
             core::conversation_checkpoint_bytes(g, lo, hi) == 0)
             same = false;
+        core::ConversationStateSizes z;
+        std::string error;
+        if (!core::conversation_session_sizes(g, s, z, error)) same = false;
+        const size_t no_ple = z.gdn + (size_t) s.qsa_alloc * (z.tail + z.dead + z.block_pos);
+        check(core::conversation_checkpoint_bytes(s, g, false) == no_ple &&
+              core::conversation_checkpoint_bytes(s, g) == no_ple + (s.ple_hist ? z.ple : 0),
+              "running-state size follows primary/TP PLE ownership, excludes later layer-stage PLE");
         delete[] s.qsa_states;
     }
     check(same, "conversation_checkpoint_bytes(g, lo, hi) is the carved session's");

@@ -2,6 +2,7 @@
 // back, the yields, and the memory replies.
 #include "idle_yield_policy.hpp"
 #include "session_runtime.hpp"
+#include "restore_failure.hpp"
 
 namespace basalt::program::serve {
 
@@ -14,25 +15,29 @@ basalt::model::Result SessionRuntime::restore_running_from(const basalt::core::C
     std::string e;
     const uint8_t* at = from.data() + rs.head.size();
     if (!rs.regions.empty() && !ckd.restore({{at, rs.regions}}, (cudaStream_t) rs.stream, e))
-        return {basalt::model::Status::Error, e};
+        throw RunningRestoreFailure{std::move(e)};
     if (!rs.peer_regions.empty()) {
         const basalt::core::OnDevice on(rs.peer_device);
+        if (!on.ok()) throw RunningRestoreFailure{"cannot select checkpoint peer device"};
         if (!ckd_peer.restore({{at + rs.regions_bytes(), rs.peer_regions}}, (cudaStream_t) rs.peer_stream, e))
-            return {basalt::model::Status::Error, e};
+            throw RunningRestoreFailure{std::move(e)};
     }
     size_t skip = rs.head.size() + rs.regions_bytes() + basalt::core::RunningState::sum(rs.peer_regions);
     int fi = 0;
     for (const basalt::core::RunningState::LaterCard& later : rs.further) {
         if (later.regions.empty()) continue;
-        if (fi >= kFurtherCkpt) return {basalt::model::Status::Error, "a layer split runs on at most 8 cards"};
+        if (fi >= kFurtherCkpt) throw RunningRestoreFailure{"a layer split runs on at most 8 cards"};
         const basalt::core::OnDevice on(later.device);
+        if (!on.ok()) throw RunningRestoreFailure{"cannot select later checkpoint device"};
         const std::vector<basalt::core::RestoreSegment> later_seg{{from.data() + skip, later.regions}};
         if (!ckd_further[fi].restore(later_seg, (cudaStream_t) later.stream, e))
-            return {basalt::model::Status::Error, e};
+            throw RunningRestoreFailure{std::move(e)};
         skip += basalt::core::RunningState::sum(later.regions);
         ++fi;
     }
-    return session().running_restored(pos, from.data());
+    auto restored = session().running_restored(pos, from.data());
+    if (!restored.ok()) throw RunningRestoreFailure{std::move(restored.message)};
+    return restored;
 }
 
 /// The pool every chain's checkpoints share (page-locked host blocks, their pages written: what --checkpoint-pool-mib
@@ -55,7 +60,7 @@ bool SessionRuntime::reserve_checkpoints() {
     // The blocks a model's load reserved before its RAM tiers read the free memory (the solo chain's, so a RAM copy
     // plans beside them) are the pool's first; the rest take what the load left: the host RAM that exists, less what
     // a request and a deferred save still need after it.
-    const size_t held = basalt::core::CheckpointBytes::allocator_type::reserved_bytes() / bytes;
+    const size_t held = basalt::core::CheckpointBytes::allocator_type::reserved_states(bytes);
     bool known = false;
     const uint64_t reserve_ram = basalt::platform::ram_reserve();
     basalt::platform::HostMemory hm;
@@ -87,8 +92,8 @@ bool SessionRuntime::reserve_checkpoints() {
         basalt::log::warn("basalt serve", "checkpoint blocks not reserved: out of host memory");
     } else {
         check_pool = pool;
-        pinned = bytes * (pool + 1);
-        basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB page-locked",
+        pinned = basalt::core::CheckpointBytes::allocator_type::locked_bytes();
+        basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB pool page-locked",
                           check_pool, (double) bytes / 1048576.0, (double) pinned / 1048576.0);
         if (basalt::program::conv_cache::pool_only_fits_roots(check_pool, o.batch))
             basalt::log::warn("basalt serve", "%zu checkpoints for %lld slots (limited by %s): one root checkpoint "
