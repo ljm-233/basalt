@@ -124,6 +124,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
             }
         }
         static const bool ready_ahead_requested = core::exp_flag("mmq_ready_lookahead") == 1;
+        static const bool required_first = core::exp_flag("mmq_required_first") == 1;
         auto* const gpu_timeline = MmqGpuTimeline::active;
         bool ready_ahead = (ready_ahead_requested || gpu_timeline) && in_place && !mx8_l &&
             mmq_gt == GGML_TYPE_IQ3_XXS && mmq_ut == GGML_TYPE_IQ3_XXS && mmq_dt == GGML_TYPE_IQ4_NL &&
@@ -161,6 +162,11 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                 static std::atomic<bool> announced{false};
                 if (!announced.exchange(true, std::memory_order_relaxed))
                     basalt::log::info("basalt prefill", "MMQ ready lookahead: active on eligible native in-place path");
+                if (required_first) {
+                    static std::atomic<bool> first_announced{false};
+                    if (!first_announced.exchange(true, std::memory_order_relaxed))
+                        basalt::log::info("basalt prefill", "MMQ required-first: active on eligible native in-place path");
+                }
             }
         }
         // Reserve all eligible group descriptors before lookahead can issue a later group's copy.
@@ -208,8 +214,9 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                         return false;
                     }
                     const int job = job_of[staged];
-                    if (job >= 0 && !mmq_ahead_ready(st.ready[(size_t) job].load(std::memory_order_acquire)))
-                        break; // do not block this group's submission on an unready future group
+                    const int state = job >= 0 ? st.ready[(size_t) job].load(std::memory_order_acquire) : kStagerReadyReady;
+                    if (!mmq_ahead_admit_future(required_first, state))
+                        break; // current group goes first; future may overlap only after submission in priority mode
                 }
                 auto* s = sample_at(staged);
                 if (s && s->last_file == (int) staged) {

@@ -345,6 +345,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         ~KvDiskDirGuard() { basalt::core::qsa_set_kv_disk_dir(""); }
     } kv_disk_dir_guard;
     const bool no_spec = cli::normalize_speculation_options(o);
+    if (basalt::core::exp_flag("mmq_required_first") == 1 && basalt::core::exp_flag("mmq_ready_lookahead") != 1) {
+        basalt::log::error("basalt generate", "mmq_required_first requires mmq_ready_lookahead=1");
+        return 2;
+    }
     if ((basalt::core::exp_flag("mmq_ready_lookahead") == 1 ||
          basalt::core::exp_flag("mmq_gpu_timeline") == 1) &&
         (!o.serve || !no_spec || o.spec != 1 || !a3b_pack || dense_pack || o.kv != "nvfp4" ||

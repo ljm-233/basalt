@@ -15,4 +15,8 @@ inline constexpr bool mmq_ahead_mapping_clear(bool current_layer, const int32_t*
 inline constexpr bool mmq_ahead_ready(int state) noexcept {
     return state == kStagerReadyReady;
 }
+// Priority mode defers any future-group transfer until the current group has submitted.
+inline constexpr bool mmq_ahead_admit_future(bool required_first, int state) noexcept {
+    return !required_first && mmq_ahead_ready(state);
+}
 }
