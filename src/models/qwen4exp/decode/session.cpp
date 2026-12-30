@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include <algorithm>
 
@@ -130,6 +131,32 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
             }
         }
     }
+    if (qsa_disk_pooled_vmm()) {
+        const QsaShapes sh = qsa_shapes(g);
+        std::string err;
+        // Independent contiguous arrays retain the original row stride, including the long-prompt scorer.
+        const uint64_t row = (uint64_t) sh.idx_dim * sizeof(float);
+        if (!s.kv_disk || !qsa_kv_fp4() || qsa_kv_elastic() > 0 || sh.idx_dim != 128 ||
+            sh.idx_block != 4 || sh.page_size != 4 ||
+            !vmm::supported() || vmm::granularity() == 0) {
+            err = "requires streamed disk KV, 128-wide indexer and device VMM";
+        } else {
+            s.disk_pooled = new KvArena();
+            const auto pages = (max_cells + 3) / 4;
+            if (!s.disk_pooled->open(std::vector<uint64_t>((size_t) s.qsa_alloc, row), pages, 4, err,
+                                     std::vector<uint64_t>((size_t) s.qsa_alloc, 2 * row)) ||
+                s.disk_pooled->flat() || !s.disk_pooled->map(std::min<int64_t>(16, max_cells), err)) {
+                if (err.empty()) err = "not a device VMM arena";
+            }
+        }
+        if (!err.empty()) {
+            basalt::log::error("basalt", "disk pooled VMM: %s", err.c_str());
+            session_release(s);
+            delete[] s.qsa_states;
+            s.qsa_states = nullptr;
+            return 0;
+        }
+    }
     // a layer whose pinned RAM could not be had (KV streaming's host copy) is half-built: going on would have the
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
     QsaKvGroup group;   // the layers' pool arrays share one range (elastic states)
@@ -138,7 +165,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
                            s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0], 0,
-                           s.kv_disk, (int) j) == 0) {
+                           s.kv_disk, (int) j, s.disk_pooled) == 0) {
             qsa_set_kv_group(nullptr);
             s.kv_group = group.arena;
             session_release(s);
@@ -278,6 +305,8 @@ void session_release(SessionState& s) {
     }
     delete s.kv_disk;
     s.kv_disk = nullptr;
+    delete s.disk_pooled;
+    s.disk_pooled = nullptr;
     s.kv_extra.erase(std::remove(s.kv_extra.begin(), s.kv_extra.end(), s.kv_group), s.kv_extra.end());
     delete s.kv_group;
     s.kv_group = nullptr;
@@ -358,6 +387,7 @@ int64_t session_kv_shared_cells(const SessionState& s) {
 }
 
 bool session_kv_usable(const SessionState& s) {
+    if (s.disk_pooled != nullptr && !s.disk_pooled->usable()) return false;
     if (s.kv_group != nullptr && !s.kv_group->usable()) return false;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena)

@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
+#include "basalt/platform/file.hpp"
 #include "models/qwen4exp/load/elastic_plan.hpp"
 #include "models/qwen4exp/serve/slot_back.hpp"
 
@@ -154,6 +155,98 @@ void test_single_layer_grouped_reset(const char* name, const ModelGeometry& g, i
     delete[] s1.qsa_states;
     cuda_check(cudaFree(sb1), "cudaFree 1-layer stage");
     (void) name;
+}
+
+void test_disk_pooled_vmm() {
+    const ModelGeometry g = tiny_qsa_geometry();
+    const auto gran = KvArena::map_granularity();
+    const int64_t max_cells = std::max<int64_t>(65536, (int64_t) (3 * gran / 128 + 4));
+    const std::string dir = basalt::platform::temp_dir() + "/basalt_disk_pooled_vmm";
+    qsa_set_kv_elastic(0);
+    qsa_set_kv_int8(false);
+    qsa_set_kv_fp4(true);
+    qsa_set_kv_resident(20480);
+    qsa_set_kv_disk_dir(dir);
+    qsa_set_disk_pooled_vmm(false);
+    const auto eager = session_bytes(g, max_cells, g.n_expert_used);
+    qsa_set_kv_disk_dir("");
+    qsa_set_disk_pooled_vmm(true);
+    check(session_bytes(g, max_cells, g.n_expert_used) == eager,
+          "pooled VMM flag without disk cannot omit eager keys");
+    qsa_set_kv_disk_dir(dir);
+    for (bool enabled : {false, true}) {
+        qsa_set_disk_pooled_vmm(enabled);
+        SessionState s;
+        void* base = nullptr;
+        const auto bytes = session_bytes(g, max_cells, g.n_expert_used);
+        cuda_check(cudaMalloc(&base, bytes), "disk pooled session alloc");
+        if (session_init(g, max_cells, g.n_expert_used, base, s) == 0) {
+            check(false, "disk pooled session init");
+            cuda_check(cudaFree(base), "disk pooled failed init free");
+            break;
+        }
+        check((s.disk_pooled != nullptr) == enabled && session_kv_cells(s) == -1 &&
+              s.kv_group == nullptr && s.kv_extra.empty(), "pooled VMM independent of ordinary elastic KV");
+        check(enabled ? eager == bytes + (uint64_t) (max_cells / 4 + 2) * 512 * s.qsa_alloc : eager == bytes,
+              "only pooled keys omitted from eager arena");
+        session_zero(s, g, nullptr, nullptr);
+        cuda_check(cudaDeviceSynchronize(), "disk pooled zero");
+        auto& st0 = s.qsa_states[s.qsa_primary()];
+        auto& st1 = s.qsa_states[s.qsa_primary() + 1];
+        check(st0.idx_pooled_stride == 128 && st1.idx_pooled_stride == 128 &&
+              st0.idx_pooled_arena == s.disk_pooled && st1.idx_pooled_arena == s.disk_pooled,
+              "original contiguous per-layer stride");
+        if (enabled && s.disk_pooled != nullptr) {
+            KvArena& a = *s.disk_pooled;
+            auto* p0 = st0.idx_pooled;
+            auto* p1 = st1.idx_pooled;
+            const int64_t before = a.cells();
+            const int64_t target = std::min(max_cells, before + 4);
+            check(a.usable() && !a.flat() && before >= 16 && before < max_cells && p0 != p1 &&
+                  (uint8_t*) p0 == a.array(0) && (uint8_t*) p1 == a.array(1),
+                  "initial range backed without full-context allocation");
+            check(a.mapped_bytes() == 2 * KvArena::array_bytes(512, 1024, (max_cells + 3) / 4, 4, 0, gran, 16),
+                  "initial granularity plus two spare rows");
+            cuda_check(cudaMemset(p0, 0x41, 512), "first layer sentinel");
+            cuda_check(cudaMemset(p1, 0x52, 512), "second layer sentinel");
+            std::string err;
+            const bool grew = a.map(target, err) && a.cells() >= target &&
+                              (uint8_t*) p0 == a.array(0) && (uint8_t*) p1 == a.array(1) &&
+                              p0 == st0.idx_pooled && p1 == st1.idx_pooled;
+            check(grew, "all-layer growth preserves stable addresses");
+            if (!grew) {
+                session_release(s);
+                delete[] s.qsa_states;
+                cuda_check(cudaFree(base), "disk pooled failed growth free");
+                break;
+            }
+            check(a.mapped_bytes() == a.bytes_for(target), "grown pooled map exact granules");
+            for (int l = 0; l < 2; ++l) {
+                float* p = l ? p1 : p0;
+                std::vector<uint8_t> row(512);
+                cuda_check(cudaMemcpy(row.data(), p, row.size(), cudaMemcpyDeviceToHost), "pooled sentinel read");
+                check(std::all_of(row.begin(), row.end(), [&](uint8_t b) { return b == (l ? 0x52 : 0x41); }),
+                      "grown arrays retain different previous bytes");
+                // The native indexer writes the spare row immediately beyond the last complete page.
+                cuda_check(cudaMemset(p + (target / 4 + 1) * 128, 0x63, 512), "pooled spare row writable");
+            }
+            session_zero(s, g, nullptr, nullptr);
+            cuda_check(cudaDeviceSynchronize(), "pooled rewind zero inside mapped extent");
+            std::vector<uint8_t> row(512);
+            cuda_check(cudaMemcpy(row.data(), p0 + (target / 4 + 1) * 128, row.size(), cudaMemcpyDeviceToHost),
+                       "pooled spare row after zero");
+            check(std::all_of(row.begin(), row.end(), [](uint8_t b) { return b == 0; }),
+                  "rewind clears live spare row");
+        }
+        session_release(s);
+        delete[] s.qsa_states;
+        cuda_check(cudaFree(base), "disk pooled session free");
+    }
+    qsa_set_disk_pooled_vmm(false);
+    qsa_set_kv_disk_dir("");
+    qsa_set_kv_fp4(false);
+    qsa_set_kv_resident(0);
+    std::printf("  disk pooled VMM session layout (off/on) checked\n");
 }
 
 void test_format(const char* name, bool int8, bool fp4, bool k8v5, int dev) {
@@ -763,6 +856,7 @@ int main() {
     int dev = 0;
     cuda_check(cudaGetDevice(&dev), "cudaGetDevice");
     std::printf("elastic_kv_resident_test:\n");
+    test_disk_pooled_vmm();
     test_format("int8", true, false, false, dev);
     test_format("nvfp4", false, true, false, dev);
     test_format("k8v5", false, false, true, dev);

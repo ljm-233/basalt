@@ -252,7 +252,7 @@ struct QsaState {
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2) rows of idx_dim, `idx_pooled_stride` floats apart
     int64_t idx_pooled_stride = 0;   ///< idx_dim: the state's own rows; layers x idx_dim: a session's layers interleaved
-    KvArena* idx_pooled_arena = nullptr;   ///< elastic arena backing `idx_pooled` (non-owning: `kv_group` or `kv_arena`), or null
+    KvArena* idx_pooled_arena = nullptr;   ///< non-owning arena backing pooled keys, or null
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
@@ -307,6 +307,9 @@ int64_t qsa_kv_resident();
 /// Disk-backed INT8 KV streaming directory (empty: disabled).
 void qsa_set_kv_disk_dir(const std::string& dir);
 const std::string& qsa_kv_disk_dir();
+/// Experimental pooled-only VMM for one NVFP4 disk session. Not the elastic KV floor.
+void qsa_set_disk_pooled_vmm(bool enabled);
+bool qsa_disk_pooled_vmm();
 /// The fewest resident cells a streamed layer may have: one verify window's selections must fit at once, with room
 /// to spare - the window's rows x 514 whole blocks (kv_stream.hpp), floored at main's 20,480 cells for 8-row windows.
 /// The rows are the process's widest window, set with the KV flags below.
@@ -387,7 +390,8 @@ inline int qsa_kv_format(const QsaState& st) {
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0,
-                        basalt::kernels::KvDiskBacking* kv_disk = nullptr, int kv_disk_layer = -1);
+                        basalt::kernels::KvDiskBacking* kv_disk = nullptr, int kv_disk_layer = -1,
+                        KvArena* disk_pooled = nullptr);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 basalt::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,

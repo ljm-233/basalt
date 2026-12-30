@@ -764,6 +764,7 @@ private:
     bool slot_kv_usable_all(int b, std::string& e);
     int64_t slot_backed_cells(int b);
     basalt::model::Result ensure_slot_backed(int b, int64_t end_pos);
+    basalt::model::Result ensure_disk_pooled(int b, int64_t end_pos);
     basalt::model::Result privatize_slot(int b, int64_t pos, bool trim_tail = false);
     bool drop_shared_slot(int b, std::string& e);
     basalt::model::Result zero_slot(int b, int64_t keep_cells = -1);

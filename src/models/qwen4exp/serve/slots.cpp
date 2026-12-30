@@ -2,6 +2,9 @@
 // and the facts the shared server reports.
 #include "admission.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/program/image_loan.hpp"
@@ -103,7 +106,39 @@ int64_t Engine::slot_backed_cells(int b) {
     return cells > 0 ? cells : 0;
 }
 
+Result Engine::ensure_disk_pooled(int b, int64_t end_pos) {
+    auto* a = ss.disk_pooled;
+    if (!a) return {};
+    if (b != 0 || end_pos < 0 || end_pos > ss.max_cells || !ss.kv_disk || !a->usable())
+        return {Status::Error, "disk pooled VMM: invalid backing or write span"};
+    if (a->cells() >= end_pos) return {};
+    const basalt::core::OnDevice on0(home_dev());
+    for (const PfPart& p : pf_parts)
+        if (!p.lent.empty())
+            return {Status::Refused, "disk pooled VMM: growth while a prompt loan is active"};
+    std::string err;
+    if (!pipe_land(err) || !commit_settle(err) || !ver.wait_commit(err) ||
+        !cards_idle("growing disk pooled keys", err) || !ss.kv_disk->wait_async_flush(err))
+        return {Status::Error, err};
+    ss.kv_disk->drain_prefetch();
+    const uint64_t need = a->grow_bytes(end_pos);
+    size_t avail = 0;
+    const size_t reserve = (size_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20;
+    if (basalt::core::gpu_mem_info_after_reserve(reserve, &avail, nullptr) != cudaSuccess)
+        return {Status::Error, "disk pooled VMM: cannot determine VRAM headroom"};
+    if (need > avail)
+        return {Status::Refused, "disk pooled VMM: growth would consume the VRAM reserve"};
+    if (!a->map(end_pos, err))
+        return {Status::Error, "disk pooled VMM: " + err};
+    if (!a->usable() || a->cells() < end_pos)
+        return {Status::Error, "disk pooled VMM: mapped write span is incomplete"};
+    basalt::log::info("basalt serve", "disk pooled VMM: %lld cells backed, %.2f MiB mapped (+%.2f MiB)",
+                      (long long) a->cells(), (double) a->mapped_bytes() / 1048576.0, (double) need / 1048576.0);
+    return {};
+}
+
 Result Engine::ensure_slot_backed(int b, int64_t end_pos) {
+    if (const Result r = ensure_disk_pooled(b, end_pos); !r.ok()) return r;
     if (std::string e; !slot_kv_usable_all(b, e)) return {Status::Error, e};
     if (kv_floor <= 0 || end_pos <= 0) return {};
     bool short_cells = false;

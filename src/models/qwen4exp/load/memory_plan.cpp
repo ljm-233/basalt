@@ -57,7 +57,9 @@ constexpr uint64_t kMiB = 1ull << 20;
 
 // The session sizes use the same KV format and resident window as run_engine. Clear both on the way out.
 struct KvSwitches {
+    const bool pooled_vmm = basalt::core::qsa_disk_pooled_vmm();
     KvSwitches(const std::string& kv, int64_t resident, const std::string& disk_dir, int window_rows) {
+        basalt::core::qsa_set_disk_pooled_vmm(false);   // retain the full index budget in dry plans
         basalt::core::qsa_set_kv_int8(kv == "int8");
         basalt::core::qsa_set_kv_fp4(kv == "nvfp4");
         basalt::core::qsa_set_kv_hybrid(kv == "k8v4");
@@ -68,6 +70,7 @@ struct KvSwitches {
         basalt::core::qsa_set_kv_window_rows(window_rows);
     }
     ~KvSwitches() {
+        basalt::core::qsa_set_disk_pooled_vmm(pooled_vmm);
         basalt::core::qsa_set_kv_int8(false);
         basalt::core::qsa_set_kv_fp4(false);
         basalt::core::qsa_set_kv_hybrid(false);
