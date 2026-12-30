@@ -102,6 +102,9 @@ int main() {
     // Unaligned split rounding matches CheckpointPool::states_in_piece
     const uint64_t u = 2 * MiB + 1;
     const uint64_t u_step = (u + 4095) / 4096 * 4096;
+    check(checkpoint_states_held({u_step + u, u, u - 1}, 3, u) == 9 &&
+              checkpoint_states_held({u_step + u, u, u - 1}, 0, u) == 0,
+          "mixed-size reservations count keep per piece, never combine partial states");
     check(checkpoint_states_held({2 * u}, 1, u) == 1 && checkpoint_states_held({u_step + u}, 1, u) == 2,
           "pin_plan held-state count matches CheckpointPool page-rounded splitting");
     // a layer split under a binding limit: smaller first-card blocks cannot satisfy larger whole-state top-up

@@ -36,6 +36,34 @@ bool fail(std::string& error, const char* what, cudaError_t status) {
     return false;
 }
 
+// Verify before snapshot/copy submission, including direct fallbacks. A deferral without a spare has no owner.
+bool transfer_device(int expected, cudaStream_t stream, int& device, std::string& error) {
+    if (const auto e = cudaGetDevice(&device); e != cudaSuccess) return fail(error, "select copy device", e);
+    if (expected >= 0 && device != expected) {
+        error = "checkpoint transfer: device mismatch";
+        return false;
+    }
+#if CUDART_VERSION >= 12080
+    if (stream && stream != cudaStreamLegacy && stream != cudaStreamPerThread) {
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        if (const auto e = cudaStreamIsCapturing(stream, &capture); e != cudaSuccess)
+            return fail(error, "query caller capture", e);
+        if (capture != cudaStreamCaptureStatusNone) {
+            error = "checkpoint transfer: caller stream is capturing";
+            return false;
+        }
+        int owner = -1;
+        if (const auto e = cudaStreamGetDevice(stream, &owner); e != cudaSuccess)
+            return fail(error, "query caller stream device", e);
+        if (owner != device) {
+            error = "checkpoint transfer: caller stream device mismatch";
+            return false;
+        }
+    }
+#endif
+    return true;
+}
+
 // One process-lifetime host-only timer, shared by exceptional recovery and ordinary event waits.
 // No driver calls, logging locks, or allocation after arming. An expired slot wins a CAS against disarm.
 class CheckpointWaitMonitor {
@@ -158,7 +186,7 @@ void map_copy_target(void* host, size_t bytes) {
 bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t stream, std::string& error) {
     if (!validate_segments(segments, error)) return false;
     int device = -1;
-    if (const auto e = cudaGetDevice(&device); e != cudaSuccess) return fail(error, "select copy device", e);
+    if (!transfer_device(-1, stream, device, error)) return false;
     bool queued = false;
     for (const SaveSegment& s : segments) {
         map_copy_target(s.host, s.bytes());
@@ -184,7 +212,7 @@ bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t 
 bool checkpoint_copy_in(const std::vector<RestoreSegment>& segments, cudaStream_t stream, std::string& error) {
     if (!validate_segments(segments, error)) return false;
     int device = -1;
-    if (const auto e = cudaGetDevice(&device); e != cudaSuccess) return fail(error, "select copy device", e);
+    if (!transfer_device(-1, stream, device, error)) return false;
     bool queued = false;
     for (const RestoreSegment& s : segments) {
         size_t at = 0;
@@ -213,12 +241,14 @@ bool running_copy_out(const RunningState& rs, uint8_t* host, std::string& error)
     size_t skip = rs.regions_bytes();
     if (!rs.peer_regions.empty()) {
         const OnDevice on(rs.peer_device);
+        if (!on.ok()) { error = "cannot select checkpoint peer device"; return false; }
         if (!checkpoint_copy_out({{at + skip, rs.peer_regions}}, (cudaStream_t) rs.peer_stream, error)) return false;
     }
     skip += RunningState::sum(rs.peer_regions);
     for (const RunningState::LaterCard& c : rs.further) {
         if (c.regions.empty()) continue;
         const OnDevice on(c.device);
+        if (!on.ok()) { error = "cannot select later checkpoint device"; return false; }
         if (!checkpoint_copy_out({{at + skip, c.regions}}, (cudaStream_t) c.stream, error)) return false;
         skip += RunningState::sum(c.regions);
     }
@@ -231,12 +261,14 @@ bool running_copy_in(const RunningState& rs, const uint8_t* host, std::string& e
     size_t skip = rs.regions_bytes();
     if (!rs.peer_regions.empty()) {
         const OnDevice on(rs.peer_device);
+        if (!on.ok()) { error = "cannot select checkpoint peer device"; return false; }
         if (!checkpoint_copy_in({{at + skip, rs.peer_regions}}, (cudaStream_t) rs.peer_stream, error)) return false;
     }
     skip += RunningState::sum(rs.peer_regions);
     for (const RunningState::LaterCard& c : rs.further) {
         if (c.regions.empty()) continue;
         const OnDevice on(c.device);
+        if (!on.ok()) { error = "cannot select later checkpoint device"; return false; }
         if (!checkpoint_copy_in({{at + skip, c.regions}}, (cudaStream_t) c.stream, error)) return false;
         skip += RunningState::sum(c.regions);
     }
@@ -248,8 +280,11 @@ CheckpointDeferral::~CheckpointDeferral() { release(); }
 void CheckpointDeferral::release() {
     const OnDevice on(device_);
     if (!on.ok()) {
-        if (dst_) platform::hard_exit(1);
-        return;   // no outstanding save; cannot release an allocation on an unverified device
+        if (dst_ || stream_ || spare_ || bounce_ || snapshot_ || landed_ || caller_) platform::hard_exit(1);
+        device_ = -1;
+        cap_ = 0;
+        tail_.clear();
+        return;
     }
     if (dst_) drain_or_stop(device_, caller_, true, stream_);
     if (landed_) cudaEventDestroy(landed_);
@@ -268,7 +303,12 @@ void CheckpointDeferral::release() {
 }
 
 bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
-    if (bytes <= cap_ || !bytes) return true;
+    if (!bytes) return true;
+    if (device_ >= 0) {
+        int current = -1;
+        if (!transfer_device(device_, nullptr, current, error)) return false;
+    }
+    if (bytes <= cap_) return true;
     if (dst_ && !finish(error)) return false;
     release();
     if (stream_ || spare_ || bounce_ || snapshot_ || landed_) {
@@ -300,6 +340,8 @@ bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
 }
 
 bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStream_t stream, const void* key, std::string& error) {
+    int current = -1;
+    if (!transfer_device(device_, stream, current, error)) return false;
     if (dst_ && !finish(error)) return false;
     if (!validate_segments(segments, error)) return false;
     size_t total = 0, loose = 0;
@@ -320,13 +362,6 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
     // No tail-vector growth after the first snapshot or deferred copy has been submitted.
     tail_.clear();
     tail_.reserve(segments.size());
-    // The caller stream belongs to the current device; never silently select a different one.
-    int current = -1;
-    if (const auto e = cudaGetDevice(&current); e != cudaSuccess) return fail(error, "select save device", e);
-    if (current != device_) {
-        error = "checkpoint transfer: save device mismatch";
-        return false;
-    }
     // snapshot: every region into the spare, in the stream's order, so work queued after this call cannot change it (a
     // launch per segment, not a copy per region)
     size_t at = 0;
@@ -377,6 +412,8 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
 }
 
 bool CheckpointDeferral::restore(const std::vector<RestoreSegment>& segments, cudaStream_t stream, std::string& error) {
+    int current = -1;
+    if (!transfer_device(device_, stream, current, error)) return false;
     if (!finish(error)) return false;
     if (!validate_segments(segments, error)) return false;
     size_t total = 0;
@@ -390,12 +427,6 @@ bool CheckpointDeferral::restore(const std::vector<RestoreSegment>& segments, cu
         total += n;
     }
     if (overflow || !spare_ || total > cap_) return checkpoint_copy_in(segments, stream, error);
-    int current = -1;
-    if (const auto e = cudaGetDevice(&current); e != cudaSuccess) return fail(error, "select restore device", e);
-    if (current != device_) {
-        error = "checkpoint transfer: restore device mismatch";
-        return false;
-    }
     // one host copy a segment into the spare, then one launch spreads it over the regions
     size_t at = 0;
     bool queued = false;
