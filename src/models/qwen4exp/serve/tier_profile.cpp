@@ -10,7 +10,7 @@ void Session::between_requests() {
         const auto& p = solo_dispatch_;
         const auto& m = p.sum.ms;
         basalt::log::raw("basalt solo CPU dispatch: slot %d, %lld valid reply windows, %lld dispatches, %lld invalid; "
-                         "totals ms: plan %.3f, activation %.3f, jobs %.3f, run %.3f, callback %.3f",
+                         "totals ms: plan %.3f, activation %.3f, jobs %.3f, run %.3f, callback %.3f\n",
                          b_, (long long) p.windows, (long long) p.sum.calls, (long long) p.invalid,
                          m[0], m[1], m[2], m[3], m[4]);
         solo_dispatch_.clear();
