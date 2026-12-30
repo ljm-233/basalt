@@ -223,10 +223,63 @@ void Verifier::stage_commit(int n_keep) {
 }
 
 bool Verifier::commit_defer(int n_keep, std::string& err) {
+    if (admission_opt_) {
+        WindowAdmission::Ticket owner;
+        if (!begin_submission(owner)) {
+            err = "verify: window retired before kept-row acceptance";
+            return false;
+        }
+        if (admission_.snapshot().accepted || commit_deferred_ != 0) {
+            err = "verify: kept rows already accepted or pending";
+            return false;
+        }
+        const int32_t prev0 = ss_->ple_prev[0], prev1 = ss_->ple_prev[1];
+        const int previous_keep = last_keep_;
+        const bool previous_go = go_recorded_;
+        auto reject = [&] {
+            ss_->ple_prev[0] = prev0;
+            ss_->ple_prev[1] = prev1;
+            last_keep_ = previous_keep;
+            go_recorded_ = previous_go;
+            // Failed host acceptance is not a reusable window. The outer owner
+            // must still settle any submitted device work before destruction.
+            released_.store(true);
+            admission_.retire();
+            return false;
+        };
+        if (!commit(n_keep, err, 2)) return reject();
+        if (cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess) {
+            err = "verify: commit event failed";
+            return reject();
+        }
+        if (!owner.accept()) {
+            err = "verify: window retired before kept-row acceptance";
+            return reject();
+        }
+        commit_deferred_ = n_keep;
+        commit_deferred_gen_ = owner.generation();
+        go_recorded_ = true;
+        return true;
+    }
     if (!commit_flush(err) || !commit(n_keep, err, 2)) return false;
     commit_deferred_ = n_keep;
+    commit_deferred_gen_ = admission_active() ? admission_gen_.load(std::memory_order_acquire) : 0;
     // the commit follows the window, not the drafts queued behind it on cs_: its graph runs beside them
-    if (cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess) { err = "verify: commit event failed"; return false; }
+    {
+        WindowAdmission::Ticket t;
+        if (!begin_submission(t)) {
+            commit_deferred_ = 0;
+            commit_deferred_gen_ = 0;
+            err = "verify: window admission retired before the deferred commit event";
+            return false;
+        }
+        if (cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess) {
+            commit_deferred_ = 0;
+            commit_deferred_gen_ = 0;
+            err = "verify: commit event failed";
+            return false;
+        }
+    }
     go_recorded_ = true;
     return true;
 }
@@ -234,7 +287,28 @@ bool Verifier::commit_defer(int n_keep, std::string& err) {
 bool Verifier::commit_flush(std::string& err) {
     if (commit_deferred_ == 0) return true;
     const int n_keep = commit_deferred_;
+    const uint64_t gen = commit_deferred_gen_;
     commit_deferred_ = 0;
+    commit_deferred_gen_ = 0;
+    if (admission_opt_) {
+        // The original generation, not a later window, owns this deferred work.
+        WindowAdmission::Ticket owner;
+        if (gen != 0 && admission_gen_.load(std::memory_order_acquire) == gen)
+            owner = admission_.acquire(gen, WindowAdmission::Kind::Submission);
+        if (!owner || !admission_.snapshot().accepted) {
+            go_recorded_ = false;
+            err = "verify: the deferred commit belongs to an unaccepted or retired window";
+            released_.store(true);
+            admission_.retire();
+            return false;
+        }
+        if (!commit(n_keep, err, 1)) {
+            released_.store(true);
+            admission_.retire();
+            return false;
+        }
+        return true;
+    }
     return commit(n_keep, err, 1);
 }
 
@@ -252,6 +326,11 @@ bool Verifier::commit_early(std::string& err) {
 
 bool Verifier::commit(int n_keep, std::string& err, int parts) {
     if (!commit_flush(err)) return false;
+    WindowAdmission::Ticket admission_ticket;
+    if (!begin_submission(admission_ticket)) {
+        err = "verify: window admission retired before commit";
+        return false;
+    }
     const int orig_parts = parts;
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }

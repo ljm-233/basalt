@@ -39,21 +39,118 @@ void release_live_verifiers(std::FILE* f) {
     for (auto& slot : g_live)
         if (Verifier* v = slot.load()) {
             const Clock::time_point t0 = Clock::now();
-            const bool done = v->release_gpu_waits(5000);
+            const bool done = v->retire_window(5000);
             if (f != nullptr)
                 std::fprintf(f, "basalt: released the verify window's GPU waits: the GPU %s\n",
                              done ? ("finished in " + std::to_string((long long) ms_since(t0)) + " ms").c_str()
-                                  : "did not finish within 5 s");
+                                  : "was not confirmed finished");
         }
     if (f != nullptr) std::fflush(f);
 }
 std::string released_note(bool drained) {
     return drained ? "; its GPU waits were released and the GPU finished"
-                   : "; its GPU waits were released but the GPU did not finish within 5 s";
+                   : "; its GPU waits were released but completion was not confirmed";
 }
 }
 
+void Verifier::publish_terminal_words() noexcept {
+    basalt::platform::store_fence();
+    for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_})
+        if (p != nullptr) *(volatile uint32_t*) p = UINT32_MAX;
+    if (h_flag_ != nullptr) {
+        *(volatile uint32_t*) (h_flag_ + 8) = UINT32_MAX;
+        *(volatile uint32_t*) (h_flag_ + 12) = UINT32_MAX;
+    }
+    if (tp_sync_ != nullptr) basalt::kernels::tp_sync_abort(*tp_sync_);
+    if (dm_ != nullptr) {
+        auto release = [](uint32_t* word) {
+            std::atomic_ref<uint32_t>(*word).store(UINT32_MAX, std::memory_order_release);
+        };
+        for (int offset : {0, 16, 48, 52, 60}) release(dm_->h_w + offset);
+        for (DecMoe::XPeer& x : dm_->xp) {
+            release(x.h_w);
+            release(x.h_w + 16);
+        }
+        dm_->tag_dirty = true;
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    basalt::platform::store_fence();
+}
+
+bool Verifier::query_retired_streams(int timeout_ms) {
+    const OnDevice on_device(device_);
+    if (!on_device.ok()) {
+        basalt::log::error("basalt", "verify release: cannot select device %d", device_);
+        gpu_left_running().store(true);
+        return false;
+    }
+    const Clock::time_point t0 = Clock::now();
+    const cudaStream_t streams[] = {cs_, cm_, sh_cs_, sh_hi_, sh_hi2_, qs_[0], qs_[1], qs_[2],
+                                    ring_hi_, ple_s_, ple_s2_, lz_s_};
+    for (cudaStream_t s : streams) {
+        if (s == nullptr) continue;
+        for (;;) {
+            const cudaError_t q = cudaStreamQuery(s);
+            if (q == cudaSuccess) break;
+            if (q != cudaErrorNotReady) {
+                basalt::log::error("basalt", "verify release stream query: %s", cudaGetErrorString(q));
+                gpu_left_running().store(true);
+                return false;
+            }
+            if (ms_since(t0) > timeout_ms) {
+                gpu_left_running().store(true);
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    return true;
+}
+
+bool Verifier::retire_window(int timeout_ms) {
+    if (!admission_opt_) return release_gpu_waits(timeout_ms);
+    released_.store(true);
+    basalt::kernels::wait_abort_release();
+    admission_.retire();
+    const Clock::time_point t0 = Clock::now();
+    while (admission_.snapshot().writers != 0) {
+        if (ms_since(t0) > timeout_ms) { gpu_left_running().store(true); return false; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    WindowAdmission::TerminalTicket terminal = admission_.claim_terminal();
+    if (terminal) {
+        publish_terminal_words();
+        terminal.complete();
+    } else if (admission_.terminal_status() != WindowAdmission::Terminal::Published) {
+        gpu_left_running().store(true);
+        return false;
+    }
+    while (admission_.snapshot().submissions != 0) {
+        if (ms_since(t0) > timeout_ms) { gpu_left_running().store(true); return false; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return query_retired_streams(timeout_ms);
+}
+
 bool Verifier::release_gpu_waits(int timeout_ms) {
+    if (admission_opt_) {
+        released_.store(true);
+        basalt::kernels::wait_abort_release();
+        admission_.retire();
+        WindowAdmission::TerminalTicket terminal = admission_.claim_terminal();
+        if (terminal) {
+            publish_terminal_words();
+            terminal.complete();
+        } else if (admission_.terminal_status() != WindowAdmission::Terminal::Published) {
+            gpu_left_running().store(true);
+            return false;
+        }
+        if (admission_.snapshot().submissions != 0) {
+            gpu_left_running().store(true);
+            return false; // outer retirement must drain after its owned ticket leaves
+        }
+        return query_retired_streams(timeout_ms);
+    }
     released_.store(true);
     // the bounded device waits (mid chain, commit finisher, the host's answers) fall through; set before the flags, which let the plan's copy go on
     basalt::kernels::wait_abort_release();
@@ -82,10 +179,22 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     basalt::platform::store_fence();
     const OnDevice on_device(device_);
+    if (!on_device.ok()) {
+        basalt::log::error("basalt", "verify release: cannot select device %d", device_);
+        gpu_left_running().store(true);
+        return false;
+    }
     const Clock::time_point t0 = Clock::now();
     for (cudaStream_t s : {cs_}) {
         if (s == nullptr) continue;
-        while (cudaStreamQuery(s) == cudaErrorNotReady) {
+        for (;;) {
+            const cudaError_t q = cudaStreamQuery(s);
+            if (q == cudaSuccess) break;
+            if (q != cudaErrorNotReady) {
+                basalt::log::error("basalt", "verify release stream query: %s", cudaGetErrorString(q));
+                gpu_left_running().store(true);
+                return false;
+            }
             if (ms_since(t0) > timeout_ms) {
                 gpu_left_running().store(true);
                 return false;
