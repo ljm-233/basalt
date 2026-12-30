@@ -767,7 +767,8 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
         return {};
     }
     if (stopped == 2) return {Status::Refused, err};
-    if (r.stop && r.stop()) {   // the engine ends a cancelled read
+    if (r.stop && r.stop() && (basalt::core::exp_flag("resident_grouped") != 1 || err == "cancelled")) {
+        // The resident grouped experiment distinguishes a clean STOP from a simultaneous hard error.
         // cancels are ordinary traffic, so the level is info; the message stays because it may be the first
         // witness of a device error
         basalt::log::info("basalt serve", "a prompt read stopped (code %lld, pos %lld): %s", (long long) stopped,

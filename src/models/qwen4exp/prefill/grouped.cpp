@@ -352,6 +352,7 @@ struct RbPingPong {
     bool failed = false;
     bool tap_copy_failed = false; // written by the worker, read only after join
     GroupedDrain* grouped_drain = nullptr;
+    std::string* resident_error = nullptr;
     std::string err_msg;
     std::thread worker;
 
@@ -485,6 +486,8 @@ struct RbPingPong {
                 if (pending > 0) --pending;
             }
             cv.notify_all();
+            // A failed resident worker has no further valid work; its owner joins and proves the drains.
+            if (!ok && resident_error) return;
         }
     }
 
@@ -499,6 +502,12 @@ struct RbPingPong {
         if (had_pending && prefaulter != nullptr) prefaulter->abort();
         cv.notify_all();
         if (worker.joinable()) worker.join();
+        // A concurrent STOP must not hide an actual Rb worker failure.
+        if (resident_error && failed && err_msg != "cancelled" &&
+            (resident_error->empty() || *resident_error == "cancelled")) {
+            try { *resident_error = err_msg; }
+            catch (...) { grouped_drain->stop("cannot preserve grouped Rb failure"); }
+        }
         const core::OnDevice od(device);
         const bool guarded = grouped_drain && grouped_drain->guarded();
         if (had_pending && (compute_stream != nullptr || guarded)) {
@@ -792,6 +801,12 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     }
 
     handled = true;
+    if (resident_mode) {
+        resident_grouped_active = true;
+        // Rb owns DMA independently of the expert Stager. Arm before issuing any Rb work.
+        grouped_drain.finishing_guard = true;
+        ping_pong.resident_error = &err;
+    }
     if (!disk_kv && !resident_mode) {
         basalt::log::info("basalt prefill",
                           "layer-grouped prefill: %lld tokens in %zu chunks, %zu super-window(s), %zu group(s) "
