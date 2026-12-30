@@ -291,6 +291,16 @@ int guard_pause_cases() {
     const uint64_t after_wake = epoch.sample();
     epoch.set_paused(false);
     check("a duplicate unpause keeps a fresh sample eligible", epoch.accepts(after_wake));
+    epoch.invalidate();
+    check("refresh rejects an older running sample", !epoch.accepts(after_wake));
+    const uint64_t after_refresh = epoch.sample();
+    check("refresh keeps a new running sample eligible", epoch.accepts(after_refresh));
+    epoch.set_paused(true);
+    const uint64_t paused_epoch = epoch.sample();
+    epoch.invalidate();
+    check("refresh invalidation preserves the pause bit", RamGuardEpoch::paused(epoch.sample()));
+    epoch.set_paused(false);
+    check("paused epoch remains rejected after resume", !epoch.accepts(paused_epoch));
     start_ram_guard(0);
     ram_guard_pause(true);
     ram_guard_pause(false);
@@ -305,6 +315,8 @@ int guard_pause_cases() {
     const RamLevel paused_level = ram_guard_level(&avail, &sampled_floor);
     ram_guard_level(nullptr, &configured_floor);
     check("paused, readings below the floor: the level stays ok", paused_level == RamLevel::Ok);
+    ram_guard_refresh();
+    check("a synchronous refresh does not judge while paused", ram_guard_level() == RamLevel::Ok);
     check("... configured floor is high", configured_floor == high_floor);
     check("... sampled floor stays zero", sampled_floor == 0);
     const uint64_t drops = ram_guard_drops();
@@ -316,7 +328,12 @@ int guard_pause_cases() {
     check("... counted as one drop", ram_guard_drops() == drops + 1);
     check("... sampled floor changes to high", sampled_floor == high_floor);
     check("... sampled domain is host when uncontainerized", !sampled_cgroup || sampled_floor <= kDefaultRamReserveBytes);
+    ram_guard_refresh();
+    check("refresh preserves a sustained low reading", ram_guard_level() != RamLevel::Ok);
+    check("refresh does not duplicate the drop count", ram_guard_drops() == drops + 1);
     start_ram_guard(0);
+    ram_guard_refresh();
+    check("fresh healthy reading is visible without polling", ram_guard_level() == RamLevel::Ok);
     ram_guard_pause(true);
     ram_guard_pause(false);
     check("floor 0 again: back to ok", ram_guard_level() == RamLevel::Ok);
