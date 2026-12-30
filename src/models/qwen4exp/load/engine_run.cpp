@@ -367,6 +367,18 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                            "A3B NVFP4 disk serve with a streamed context");
         return 2;
     }
+    const bool stage_reuse_exp = basalt::core::exp_flag("grouped_fused_stage_reuse") == 1;
+    if (stage_reuse_exp &&
+        (!o.serve || !no_spec || o.spec != 1 || !a3b_pack || dense_pack || o.kv != "nvfp4" || o.kv_disk.empty() ||
+         o.kv_resident <= 0 || o.kv_resident >= o.max_context ||
+         o.gpus.mode != basalt::program::GpuMode::One || o.gpus.cards.size() != 1 ||
+         o.max_running != 1 || o.batch > 1 || o.vision || o.vision_in_engine || !o.adapters.empty() ||
+         !o.mtp.empty() || !o.dflash2.empty() || !o.dmtp.empty() ||
+         !o.prefill_given || o.prefill_auto || o.prefill_chunk != 4096)) {
+        basalt::log::error("basalt generate", "grouped_fused_stage_reuse requires a fresh single-card, single-slot "
+                           "A3B NVFP4 disk serve, no speculation/drafters/vision/adapters, and fixed --prefill 4096");
+        return 2;
+    }
     const double checkpoint_lazy = basalt::core::exp_flag("checkpoint_pool_lazy");
     if (exact_checkpoint_experiment() &&
         ((checkpoint_lazy != 0 && checkpoint_lazy != 1) || !o.serve || !no_spec || !a3b_pack || dense_pack || o.kv != "nvfp4" || o.kv_disk.empty() || o.kv_resident <= 0 ||
