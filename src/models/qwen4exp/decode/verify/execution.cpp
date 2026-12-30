@@ -587,19 +587,25 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
-            w.layer = (int) (l + 1);
-            w.n_tok = std::min(n, (int) kVerifyMaxT);
-            w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
-            w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
-            w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
-            w.arrive.store(0, std::memory_order_relaxed);
-            w.ready.store(0, std::memory_order_relaxed);
-            w.blob = nullptr;
-            if (w.diag.enabled) {
-                const auto* file = w.file_diag_src;
-                w.diag.start(file != nullptr, file ? file->resident_bytes() : 0, file && file->complement_ready());
+            // FileExpertSource::resident_blob returns null without a ready complement.
+            // Recheck at every opportunity after the existing drain; restore normal warm-up if RAM returns.
+            if (w.skip_unresident && w.file_src != nullptr && !w.file_src->complement_ready()) {
+                ++w.skipped_unresident;
+            } else {
+                w.layer = (int) (l + 1);
+                w.n_tok = std::min(n, (int) kVerifyMaxT);
+                w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
+                w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
+                w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
+                w.arrive.store(0, std::memory_order_relaxed);
+                w.ready.store(0, std::memory_order_relaxed);
+                w.blob = nullptr;
+                if (w.diag.enabled) {
+                    const auto* file = w.file_src;
+                    w.diag.start(file != nullptr, file ? file->resident_bytes() : 0, file && file->complement_ready());
+                }
+                warm_pool_->idle_start(&warm_job, &w, 2 * warm_pool_->active_workers());
             }
-            warm_pool_->idle_start(&warm_job, &w, 2 * warm_pool_->active_workers());
         }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);

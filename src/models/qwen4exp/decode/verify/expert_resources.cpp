@@ -295,7 +295,8 @@ bool Verifier::dm_init(std::string& err) {
         w->rs = std::move(rs4_h);
         w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->k = (int) K; w->src = warm_src_;
         w->diag.enabled = basalt::core::exp_flag("cpu_warm_diag", 0) == 1.0;
-        if (w->diag.enabled) w->file_diag_src = dynamic_cast<const FileExpertSource*>(warm_src_);
+        w->skip_unresident = basalt::core::exp_flag("cpu_warm_skip_unresident", 0) == 1.0;
+        if (w->diag.enabled || w->skip_unresident) w->file_src = dynamic_cast<const FileExpertSource*>(warm_src_);
         w->bytes = lay.fmt[0].bytes;
         w->down_off = lay.fmt[0].down_off;
         w->logits.assign((size_t) kVerifyDmMaxRows * g.n_expert, 0.0f);
@@ -337,6 +338,9 @@ void Verifier::dm_free() {
                     (unsigned long long)w.file_resident_max, (unsigned long long)w.complement_ready);
             } catch (...) {}
         }
+        if (d->warm->skip_unresident && d->warm->skipped_unresident)
+            basalt::log::info("basalt verify", "CPU warm no-resident skips=%llu",
+                              (unsigned long long)d->warm->skipped_unresident);
         delete d->warm;
     }
     if (d->pdev >= 0) {

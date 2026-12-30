@@ -58,6 +58,7 @@ credentials and prompt data. Review any backtraces for sensitive values before s
 | `--profile` | serve | GPU stage times per request. Not for A/B timing. |
 | `--wait-stats` | serve | Host wait times in the decode loop. |
 | `--exp solo_dispatch_profile=1` | serve | Read existing CPU dispatch counters for known solo reply windows at request boundaries. No GPU timestamps or extra synchronization; off by default. Run includes pool scheduling, computation and waits, not just arithmetic. |
+| `--exp cpu_warm_skip_unresident=1` | serve | Skip CPU expert prediction for a file source when its resident complement is not ready; automatically resume after readiness. Off by default, leaves other sources and routing unchanged. |
 | `--gap-warnings [N\|all]` (or `=N\|all`) | serve | A warning line per decode gap over N ms (default 50), naming its cause; `all` drops the per-slot limit; at most 1000 lines an hour, then one capped line. `basalt serve --debug` turns it on. |
 | `--trace-ring[=S]` | serve | Flight recorder: keeps the last S s of trace events in RAM (default 10, at most 60), dumped to a JSON file by `POST /v1/trace`; the dumps open in [ui.perfetto.dev](https://ui.perfetto.dev). `basalt serve --debug` turns it on. |
 | `--trace-dir DIR` | serve | Where the trace dumps go (default `basalt-traces`). |
