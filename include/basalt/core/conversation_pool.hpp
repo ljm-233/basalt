@@ -184,6 +184,25 @@ struct PooledAlloc {
         }
         return n;
     }
+    /// How many allocations fit in a reserved piece, matching this allocator's page-aligned splits.
+    /// Under kMinBytes allocate() bypasses the pool completely.
+    static constexpr size_t states_in_piece(size_t piece_bytes, size_t bytes) noexcept {
+        if (bytes < kMinBytes || piece_bytes < bytes) return 0;
+        if (bytes > ~size_t(0) - (kAlign - 1)) return 1;
+        const size_t step = (bytes + kAlign - 1) / kAlign * kAlign;
+        return 1 + (piece_bytes - bytes) / step;
+    }
+    /// Only free reserved pieces count; occupied checkpoint memory is not available for another state.
+    static size_t reserved_states(size_t bytes) {
+        if (bytes < kMinBytes) return 0;
+        Pool& p = pool();
+        std::lock_guard<std::mutex> lk(p.mu);
+        size_t n = 0;
+        for (const Block& b : p.blocks) {
+            if (in(p.reserved, b.ptr) != nullptr) n += states_in_piece(b.bytes, bytes);
+        }
+        return n;
+    }
     /// The bytes of the blocks reserved for checkpoints, in the pool or held by checkpoints.
     static size_t reserved_bytes() {
         Pool& p = pool();

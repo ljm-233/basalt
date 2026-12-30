@@ -1,5 +1,7 @@
 // src/program/serve/runtime.cpp - lifecycle of the persistent engine.
 #include "state.hpp"
+#include "err_line.hpp"
+#include "restore_failure.hpp"
 #include "prompt_parts.hpp"
 
 #include "basalt/core/on_device.hpp"
@@ -502,31 +504,43 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
     }
     c.state_a.resize(rs.bytes());
     std::memcpy(c.state_a.data(), rs.head.data(), rs.head.size());
-    // each card's part on its own device
+    // A failed later card or a C++ allocation exception must settle every part keyed to this
+    // local checkpoint before its owner can unwind. This guard precedes the first submission.
+    struct CaptureDrain {
+        basalt::core::CheckpointDeferral& first;
+        basalt::core::CheckpointDeferral& peer;
+        basalt::core::CheckpointDeferral* further;
+        int count;
+        const void* key;
+        bool keep = false;
+        ~CaptureDrain() noexcept {
+            if (keep || key == nullptr) return;
+            auto settle = [&](basalt::core::CheckpointDeferral& part) noexcept {
+                if (part.pending() != key) return;
+                try {
+                    std::string ignored;
+                    (void) part.finish(ignored);   // correct device selected by the owner itself
+                } catch (...) {
+                    // A diagnostic allocation can throw after a successful drain: keep settling
+                    // the remaining cards, but never unwind a still-unconfirmed owner.
+                    if (part.pending() == key) basalt::platform::hard_exit(1);
+                }
+                if (part.pending() == key) basalt::platform::hard_exit(1);
+            };
+            settle(first);
+            settle(peer);
+            for (int i = 0; i < count; ++i) settle(further[i]);
+        }
+    } guard{ckd, ckd_peer, ckd_further, kFurtherCkpt, c.state_a.data()};
+    // every caller drains the pending save first (ckd_finish); no other checkpoint is in flight here
     const std::vector<basalt::core::SaveSegment> seg{{c.state_a.data() + rs.head.size(), rs.regions}};
-    // every caller drains the pending save first (ckd_finish), so nothing but this checkpoint's own part is in flight here
     if (!rs.regions.empty() && !ckd.save(seg, (cudaStream_t) rs.stream, c.state_a.data(), err)) return false;
-    // a later card's part can fail while an earlier one is still on its way into these bytes, and the caller destroys
-    // `c` (it is in no chain yet, so ckd_finish must not run here): let every part keyed to them land first
-    const void* key = c.state_a.data();
-    const auto settle = [this, key](std::string& fe) {
-        if (ckd.pending() == key) ckd.finish(fe);
-        if (ckd_peer.pending() == key) {
-            const basalt::core::OnDevice on(ckd_peer_dev);
-            ckd_peer.finish(fe);
-        }
-        for (int i = 0; i < kFurtherCkpt; ++i) if (ckd_further[i].pending() == key) {
-            const basalt::core::OnDevice on(ckd_further_dev[i]);
-            ckd_further[i].finish(fe);
-        }
-    };
     if (!rs.peer_regions.empty()) {
         const basalt::core::OnDevice on(rs.peer_device);
+        if (!on.ok()) { err = "cannot select checkpoint peer device"; return false; }
         ckd_peer_dev = rs.peer_device;
         const std::vector<basalt::core::SaveSegment> ps{{c.state_a.data() + rs.head.size() + rs.regions_bytes(), rs.peer_regions}};
         if (!ckd_peer.save(ps, (cudaStream_t) rs.peer_stream, c.state_a.data(), err)) {
-            std::string fe;
-            settle(fe);
             return false;
         }
     }
@@ -537,30 +551,25 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
         if (fi >= kFurtherCkpt) {
             ckd_further_n = fi;
             err = "a layer split runs on at most 8 cards";
-            std::string fe;
-            settle(fe);
             return false;
         }
         const basalt::core::OnDevice on(later.device);
+        if (!on.ok()) { err = "cannot select later checkpoint device"; return false; }
         ckd_further_dev[fi] = later.device;
         const std::vector<basalt::core::SaveSegment> later_seg{{c.state_a.data() + skip, later.regions}};
         if (!ckd_further[fi].save(later_seg, (cudaStream_t) later.stream, c.state_a.data(), err)) {
-            std::string fe;
-            settle(fe);
             return false;
         }
         skip += basalt::core::RunningState::sum(later.regions);
         ++fi;
     }
     for (int i = fi; i < ckd_further_n; ++i) if (ckd_further[i].pending()) {
-        const basalt::core::OnDevice on(ckd_further_dev[i]);
         if (!ckd_further[i].finish(err)) {
-            std::string fe;
-            settle(fe);
             return false;
         }
     }
     ckd_further_n = fi;
+    guard.keep = true;
     return true;
 }
 
@@ -577,6 +586,10 @@ bool Runtime::slot_turn_checkpoint(int b) {
     BSlot& sl = bs[(size_t) b];
     if (o.prompt_cache <= 0) return true;
     ckd_finish();   // the save before this one lands first
+    // Slot eviction and insertion must not allocate while a local checkpoint owns an in-flight save.
+    static_assert(std::is_nothrow_move_constructible_v<ConvCheckpoint>);
+    static_assert(std::is_nothrow_move_assignable_v<ConvCheckpoint>);
+    sl.checks.reserve(sl.checks.size() + 1);
     ConvCheckpoint c;
     if (!capture_check(slot_session(b), sl.p, ConvCheckpoint::kTurnEnd, sl.ids.data(), sl.imgs, c)) {
         if (!state_refused) return false;
@@ -700,6 +713,10 @@ int Runtime::run_requests() {
         Flow flow = Flow::error;
         try {
             flow = dispatch();
+        } catch (const RunningRestoreFailure& failure) {
+            // The transfer failed after it could have changed the live state. Retire this child,
+            // not just its cached prefix; never let the same slot fall through to a reread.
+            emit_engine_exit("checkpoint running-state restore failed: " + failure.reason);
         } catch (const std::bad_alloc&) {
             // A failed host allocation (Windows refuses one when the commit limit is reached while RAM still looks
             // free) ends the engine here, with its cause in the log and on the protocol, not as an unhandled C++

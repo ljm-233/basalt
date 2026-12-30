@@ -237,6 +237,31 @@ int main() {
         check(b_d.read() == std::vector<uint8_t>(host.begin() + (std::ptrdiff_t) b_at, host.end()),
               "copy in restores the fourth card");
     }
+#if CUDART_VERSION >= 12080
+    {   // None of the direct or deferred paths may query the device of, or enqueue on, a captured stream.
+        cuda_check(cudaStreamBeginCapture(work, cudaStreamCaptureModeRelaxed));
+        CheckpointDeferral none;
+        check(!none.save({}, work, nullptr, err), "capturing stream rejects even zero direct save");
+        check(!deferral.save({{a.data(), d.regions()}}, work, a.data(), err),
+              "capturing stream rejects reserved save before snapshot");
+        check(!deferral.restore({}, work, err), "capturing stream rejects restore");
+        check(!checkpoint_copy_out({}, work, err) && !checkpoint_copy_in({}, work, err),
+              "capturing stream rejects both direct helpers");
+        cudaGraph_t graph = nullptr;
+        cuda_check(cudaStreamEndCapture(work, &graph));
+        if (graph) cuda_check(cudaGraphDestroy(graph));
+        check(deferral.pending() == nullptr, "rejected capture leaves no pending checkpoint");
+    }
+#endif
+    if (n_dev > 1) {
+        int home = -1;
+        cuda_check(cudaGetDevice(&home));
+        cuda_check(cudaSetDevice((home + 1) % n_dev));
+        check(!deferral.save({}, nullptr, nullptr, err), "wrong current device rejects zero fallback");
+        check(!deferral.restore({}, nullptr, err), "wrong current device rejects restore");
+        check(!deferral.reserve(total, err), "wrong current device rejects existing spare");
+        cuda_check(cudaSetDevice(home));
+    }
     cudaStreamDestroy(work);
     std::printf("checkpoint_transfer_test: %d checks passed\n", checks);
     return 0;

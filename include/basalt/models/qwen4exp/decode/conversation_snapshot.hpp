@@ -84,7 +84,8 @@ bool conversation_checkpoint_save_layers(ConversationCheckpoint& checkpoint, con
                                          const ModelGeometry& g, int64_t layer_lo, int64_t layer_hi, std::string& error);
 /// The bytes of one checkpoint of this session's carve: what its host parts add up to, and the size of the device buffer
 /// a deferred save snapshots into.
-size_t conversation_checkpoint_bytes(const SessionState& session, const ModelGeometry& g);
+/// `include_ple=false` mirrors the server's non-primary layer-split running-state region list.
+size_t conversation_checkpoint_bytes(const SessionState& session, const ModelGeometry& g, bool include_ple = true);
 /// The same for a session of layers [layer_lo, layer_hi) as session_init carves it (its PLE history included), from the
 /// geometry alone: what a start sizes beside its expert cache and --gpu-plan counts.
 size_t conversation_checkpoint_bytes(const ModelGeometry& g, int64_t layer_lo, int64_t layer_hi);
