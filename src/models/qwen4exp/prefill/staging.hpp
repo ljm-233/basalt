@@ -29,6 +29,7 @@
 #include "stager_wait_profile.hpp"
 #include "stager_preadv.hpp"
 #include "stager_ready_wait.hpp"
+#include "stager_ring_wait.hpp"
 
 namespace basalt::prefill {
 using namespace detail;
@@ -74,6 +75,8 @@ struct Stager {
     int device = -1;
     StagerWaitProfile wait_profile;
     bool ready_wait = false;
+    bool ring_wait = false;
+    std::atomic<uint64_t> ring_epoch{0};
     mutable std::mutex ready_mu;
     mutable std::condition_variable ready_cv;
     int coalesce = 1;
@@ -82,6 +85,9 @@ struct Stager {
     bool init(size_t blob_bytes, int nthreads, bool blocking_sync = false) {
         wait_profile.enabled = basalt::core::exp_flag("stager_wait_profile", 0) == 1.0;
         ready_wait = basalt::core::exp_flag("stager_ready_wait", 0) == 1.0;
+#if defined(__linux__)
+        ring_wait = basalt::core::exp_flag("stager_ring_wait", 0) == 1.0;
+#endif
         coalesce = resolve_stager_coalesce(basalt::core::exp_flag("stager_coalesce", 1));
         wait_profile.coalesce_enabled = coalesce == 2;
         max_io_threads = resolve_stager_io_threads(
@@ -165,6 +171,7 @@ struct Stager {
         cudaError_t expected = cudaSuccess;
         failure.compare_exchange_strong(expected, error, std::memory_order_acq_rel);
         abort.store(true, std::memory_order_release);
+        if (ring_wait) wake_ring_slot(ring_epoch);
         if (ready_wait) ready_cv.notify_all();
         return first_error();
     }
@@ -189,12 +196,10 @@ struct Stager {
             if (wait_profile.enabled) {
                 if (!abort.load(std::memory_order_acquire) && issued.load(std::memory_order_acquire) <= j - kRing) {
                     StagerWaitScope scope(wait_profile, StagerWaitKind::Ring);
-                    while (!abort.load(std::memory_order_acquire) && issued.load(std::memory_order_acquire) <= j - kRing)
-                        std::this_thread::yield();
+                    wait_ring_slot(issued, abort, ring_epoch, j - kRing, ring_wait);
                 }
             } else {
-                while (!abort.load(std::memory_order_acquire) && issued.load(std::memory_order_acquire) <= j - kRing)
-                    std::this_thread::yield();
+                wait_ring_slot(issued, abort, ring_epoch, j - kRing, ring_wait);
             }
         }
         if (abort.load(std::memory_order_acquire)) return false;
@@ -337,12 +342,10 @@ struct Stager {
                     if (wait_profile.enabled) {
                         if (!abort.load(std::memory_order_acquire) && issued.load(std::memory_order_acquire) <= j - kRing) {
                             StagerWaitScope scope(wait_profile, StagerWaitKind::Ring);
-                            while (!abort.load(std::memory_order_acquire) && issued.load(std::memory_order_acquire) <= j - kRing)
-                                std::this_thread::yield();
+                            wait_ring_slot(issued, abort, ring_epoch, j - kRing, ring_wait);
                         }
                     } else {
-                        while (!abort.load(std::memory_order_acquire) && issued.load(std::memory_order_acquire) <= j - kRing)
-                            std::this_thread::yield();
+                        wait_ring_slot(issued, abort, ring_epoch, j - kRing, ring_wait);
                     }
                 }
                 if (abort.load(std::memory_order_acquire)) {
@@ -538,6 +541,7 @@ struct Stager {
         }
         if (const cudaError_t e = cudaEventRecord(dma_done[j % kRing], copy); e != cudaSuccess) return latch_error(e);
         issued.store(j + 1, std::memory_order_release);
+        if (ring_wait) wake_ring_slot(ring_epoch);
         return first_error();
     }
     /// No job is running after this (the end of a layer, or an early return in the middle of one).
@@ -545,6 +549,7 @@ struct Stager {
         // Close the claim generation with an acquiring RMW: a successful earlier claim's active++ precedes our wait.
         head.exchange((uint64_t) gen << 32, std::memory_order_acq_rel);   // n = 0: nothing more to claim
         abort.store(true, std::memory_order_release);
+        if (ring_wait) wake_ring_slot(ring_epoch);
         if (ready_wait) ready_cv.notify_all();
         if (wait_profile.enabled) {
             if (active.load(std::memory_order_acquire) != 0) {
