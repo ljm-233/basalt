@@ -537,6 +537,10 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             w.arrive.store(0, std::memory_order_relaxed);
             w.ready.store(0, std::memory_order_relaxed);
             w.blob = nullptr;
+            if (w.diag.enabled) {
+                const auto* file = w.file_diag_src;
+                w.diag.start(file != nullptr, file ? file->resident_bytes() : 0, file && file->complement_ready());
+            }
             warm_pool_->idle_start(&warm_job, &w, 2 * warm_pool_->active_workers());
         }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();

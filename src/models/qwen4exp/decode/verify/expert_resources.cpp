@@ -294,6 +294,8 @@ bool Verifier::dm_init(std::string& err) {
         w->rq = std::move(rq4_h);
         w->rs = std::move(rs4_h);
         w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->k = (int) K; w->src = warm_src_;
+        w->diag.enabled = basalt::core::exp_flag("cpu_warm_diag", 0) == 1.0;
+        if (w->diag.enabled) w->file_diag_src = dynamic_cast<const FileExpertSource*>(warm_src_);
         w->bytes = lay.fmt[0].bytes;
         w->down_off = lay.fmt[0].down_off;
         w->logits.assign((size_t) kVerifyDmMaxRows * g.n_expert, 0.0f);
@@ -320,6 +322,21 @@ void Verifier::dm_free() {
     gs_free();
     if (d->warm != nullptr) {
         warm_pool_->idle_stop();
+        const auto& w = d->warm->diag;
+        if (w.enabled) {
+            try {
+                basalt::log::info("basalt verify",
+                    "cpu_warm_diag starts=%llu scoring=%llu selected=%llu none=%llu resident=%llu null=%llu "
+                    "read_jobs=%llu touched_bytes=%llu file_samples=%llu file_resident_min=%llu "
+                    "file_resident_max=%llu complement_ready=%llu",
+                    (unsigned long long)w.starts, (unsigned long long)w.scoring.load(),
+                    (unsigned long long)w.selected.load(), (unsigned long long)w.no_choice.load(),
+                    (unsigned long long)w.nonnull.load(), (unsigned long long)w.null.load(),
+                    (unsigned long long)w.read_jobs.load(), (unsigned long long)w.read_bytes.load(),
+                    (unsigned long long)w.file_samples, (unsigned long long)w.file_resident_min,
+                    (unsigned long long)w.file_resident_max, (unsigned long long)w.complement_ready);
+            } catch (...) {}
+        }
         delete d->warm;
     }
     if (d->pdev >= 0) {

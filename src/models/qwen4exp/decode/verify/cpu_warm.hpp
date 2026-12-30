@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.hpp"
+#include "cpu_warm_diag.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
@@ -23,6 +24,8 @@ struct CpuWarm {
     int n_expert = 0, n_embd = 0, k = 0;
     size_t bytes = 0, down_off = 0;   ///< a blob's bytes, where its down rows start
     ExpertSource* src = nullptr;
+    const FileExpertSource* file_diag_src = nullptr;
+    CpuWarmDiag diag;
     // the job in flight
     int layer = 0, n_tok = 0;
     const uint8_t* xq = nullptr;                      ///< the ring's q8_1 rows, tokens back to back

@@ -105,6 +105,7 @@ void warm_select(CpuWarm& c) {
     for (int e = 0; e < NE; ++e)
         if (score[e] > 0.0f && (best < 0 || score[e] > score[best])) best = e;
     c.blob = best >= 0 ? c.src->resident_blob(c.layer, best) : nullptr;
+    c.diag.select(best >= 0, c.blob != nullptr);
 }
 
 // 2 W jobs: jobs 0..W-1 each score a slice of the router, and the last to finish picks the expert; jobs W..2W-1 each
@@ -113,6 +114,7 @@ void warm_select(CpuWarm& c) {
 void warm_job(void* ctx, int j, int W, const std::atomic<bool>& stop) {
     CpuWarm& c = *(CpuWarm*) ctx;
     if (j < W) {
+        c.diag.score();
         warm_logits(c, c.n_expert * j / W, c.n_expert * (j + 1) / W, stop);
         if (c.arrive.fetch_add(1, std::memory_order_acq_rel) + 1 == W) {
             if (!stop.load(std::memory_order_relaxed)) warm_select(c);
@@ -128,7 +130,7 @@ void warm_job(void* ctx, int j, int W, const std::atomic<bool>& stop) {
     // this worker's share of the blob, one load per line: the gate and up rows first (computed first), then the down
     // rows, so a read the doorbell cuts short has warmed the start of the computation
     if (c.blob == nullptr) return;
-    uint64_t x = 0;
+    uint64_t x = 0, touched = 0;
     for (int part = 0; part < 2; ++part) {
         const size_t r0 = part == 0 ? 0 : c.down_off, r1 = part == 0 ? c.down_off : c.bytes;
         const size_t per = ((r1 - r0 + (size_t) W - 1) / (size_t) W + 63) & ~(size_t) 63;
@@ -138,8 +140,10 @@ void warm_job(void* ctx, int j, int W, const std::atomic<bool>& stop) {
             const uint8_t* p = c.blob + o;
             const size_t n = std::min<size_t>(4096, b1 - o);
             for (size_t q = 0; q + 8 <= n; q += 64) x += *(const volatile uint64_t*) (p + q);
+            if (c.diag.enabled) touched += CpuWarmDiag::bytes_touched(n);
         }
     }
+    c.diag.read(touched);
     if (x == 0x9e3779b97f4a7c15ull) c.sink.fetch_add(x, std::memory_order_relaxed);   // keeps the loads
 }
 
