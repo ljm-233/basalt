@@ -1,5 +1,7 @@
 // src/models/qwen4exp/decode/expert_dispatch.cpp - the pool's side of a layer: which routed experts go where.
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/models/qwen4exp/phase_shadow_trace.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -130,6 +132,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) (n_tok * k));
     if ((int64_t) d.fetch_groups.size() <= d.layers) d.fetch_groups.resize((size_t) d.layers + 1, 0);
     d.fetch_groups[(size_t) d.layers] = 0;
+    static const bool shadow_trace = basalt::core::exp_flag("phase_shadow_trace") == 1;
+    const uint64_t shadow_w = shadow_trace && !d.prompt ? phase_shadow::current(&d) : 0;
+    // One actual CPU job per routed file expert, in this one-token window. No blob lookups added.
+    phase_shadow::FileJob shadow_jobs[32];
+    size_t shadow_n = 0;
     const auto c0 = std::chrono::steady_clock::now();
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
@@ -338,6 +345,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int16_t& jo = d.job_of[(size_t) e];
             if (jo >= 0 && d.jobs_multi[(size_t) jo].nt == MAXT) jo = -1;   // a full job: the next entries of the expert start another
             if (jo < 0) {
+                if (shadow_w && shadow_n >= 32)
+                    std::fprintf(stderr,"phase_shadow invalid w=%llu reason=job_capacity\n",(unsigned long long)shadow_w);
+                if (shadow_w && shadow_n < 32 && !d.src->pinned(d.layers, e)) {
+                    int fd = -1; uint64_t off = 0;
+                    if (d.src->file_extent(d.layers, e, fd, off) && fd >= 0)
+                        shadow_jobs[shadow_n++] = {phase_shadow::now(), lay.blob_size(d.layers, e), (int32_t)e};
+                }
                 const uint8_t* b = d.src->blob(d.layers, e);
                 if (b == nullptr) {
                     d.failed = true;
@@ -406,6 +420,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.ms_run += ms(c3, c4);
     if (njobs > 0 && n_tok > 12 && !d.fixed_costs) d.cpu_us_expert += 0.02 * (1e3 * ms(c3, c4) / (double) njobs - d.cpu_us_expert);   // (what the pool took a job: a wide window's)
     d.multi_misses += njobs;
+    for (size_t i=0; i<shadow_n; ++i) phase_shadow::file_job(shadow_w,d.layers,shadow_jobs[i]);
     ++d.layers;
     d.experts += n_tok * k;
 }

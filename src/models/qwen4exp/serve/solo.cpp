@@ -3,6 +3,7 @@
 // one conversation's windows run on the verifier's solo path, its kept rows commit at once, and the draft layer drafts from
 // the window's rows, all behind the same session hooks as a slot.
 #include "basalt/core/diag.hpp"
+#include "basalt/models/qwen4exp/phase_shadow_trace.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -244,7 +245,11 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
         drive.d.usage_weight = (float) ver.solo_max_t() / (float) r.n_tokens;
     const bool prioritize = loan_return_.state.active() && shape_index() == kA3bShape;
     if (prioritize) loan_return_.state.begin_window(drive.d.usage);
+    static const bool shadow_trace = basalt::core::exp_flag("phase_shadow_trace") == 1;
+    basalt::core::phase_shadow::Scope shadow(shadow_trace && r.n_tokens == 1 && !tp.active && !peer.valid() &&
+        win_pool_user == (void*) &drive && !drive.d.prompt && g.n_layers == 40 && g.n_expert == 256, &drive.d, r.pos);
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
+    shadow.finish(ran && !drive.d.failed, drive.d.layers);
     drive.d.usage_weight = 1.0f;
     ver.set_taps_hook(nullptr);
     if (!ran || drive.d.failed) {

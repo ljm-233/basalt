@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/serve/usage_counts.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
+#include "basalt/models/qwen4exp/phase_shadow_trace.hpp"
 #include "residency_upload.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -470,6 +471,21 @@ bool Engine::xq_round() {
             return false;
         }
         xq_stage = 1;
+        if (basalt::core::exp_flag("phase_shadow_trace") == 1 && !tp.active && !peer.valid() && srcp == &src &&
+            g.n_layers == 40 && g.n_expert == 256 && drive.d.usage.size() == (size_t)g.n_layers*g.n_expert) {
+            namespace sh = basalt::core::phase_shadow;
+            sh::plan = {this,sh::plan_seq.fetch_add(1,std::memory_order_relaxed)+1};
+            const auto ns = sh::now();
+            std::fprintf(stderr,"phase_shadow plan p=%llu w=%llu ns=%llu count=%zu\n",(unsigned long long)sh::plan.id,
+                (unsigned long long)sh::window_seq.load(std::memory_order_relaxed),(unsigned long long)ns,xq.size());
+            for (const XSwap& x : xq) {
+                int fd=-1;uint64_t off=0;
+                if(x.p2p||src.pinned(x.layer,x.in)||!src.file_extent(x.layer,x.in,fd,off)||fd<0)continue;
+                const float score=drive.d.usage[(size_t)x.layer*g.n_expert+x.in];
+                std::fprintf(stderr,"phase_shadow candidate p=%llu layer=%d e=%d bytes=%llu native=%.9g\n",(unsigned long long)sh::plan.id,
+                    x.layer,x.in,(unsigned long long)lay.blob_size(x.layer,x.in),(double)score);
+            }
+        }
     }
     for (float& v : drive.d.usage) v *= fast_decay;
     return true;
@@ -640,6 +656,18 @@ bool Engine::xq_advance(bool wait) {
         std::string perr;
         if (!peer.reassign(x.layer, x.in, x.lout, x.out, srcp->blob(x.lout, x.out), perr))
             basalt::log::warn("basalt serve", "%s", perr.c_str());
+    }
+    if (basalt::core::exp_flag("phase_shadow_trace") == 1 && basalt::core::phase_shadow::plan.engine == this) {
+        namespace sh = basalt::core::phase_shadow;
+        const bool settled = !nowait && !xq_word_failed && xq_copy_ok.size()==xq.size();
+        const auto ns=sh::now();
+        for(size_t i=0;i<xq.size();++i) {
+            const XSwap& x=xq[i];
+            if(settled && xq_copy_ok[i]) std::fprintf(stderr,"phase_shadow landed p=%llu layer=%d e=%d ns=%llu\n",
+                (unsigned long long)sh::plan.id,x.layer,x.in,(unsigned long long)ns);
+        }
+        std::fprintf(stderr,"phase_shadow plan_end p=%llu settled=%d ns=%llu\n",(unsigned long long)sh::plan.id,int(settled),(unsigned long long)ns);
+        sh::plan={};
     }
     xq.clear();
     xq_copy_ok.clear();
