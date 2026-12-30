@@ -30,6 +30,7 @@ void chain_b_off(Context& context, int dev) {
 
 int cache_size(Context& context) {
     auto& o = *context.o;
+    const int requested_slots = o.expert_cache;
     auto& multi_gpu = *context.multi_gpu;
     auto& err = *context.err;
     auto& g = *context.g;
@@ -675,6 +676,11 @@ int cache_size(Context& context) {
     context.peer_prompt_bytes = peer_prompt_bytes;
     context.xcache = &xcache;
     context.kv_tail_slots = &kv_tail_slots;
+    if (basalt::core::qsa_disk_pooled_vmm() && xcache.slots() != requested_slots) {
+        basalt::log::error("basalt generate", "disk pooled VMM: fixed expert cache changed from %d to %lld slots",
+                          requested_slots, (long long) xcache.slots());
+        return 1;
+    }
     return cache_fill(context);
 }
 

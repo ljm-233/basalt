@@ -12,6 +12,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
+#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "models/qwen4exp/decode/layer_internal.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
@@ -319,6 +320,12 @@ int sessions(Context& context) {
         if (basalt::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
             basalt::log::error("basalt generate", "session_init failed");
             return 1;
+        }
+        if (ss.disk_pooled != nullptr) {
+            solo_kv_bytes += ss.disk_pooled->mapped_bytes();
+            basalt::log::info("basalt generate", "disk pooled VMM: %lld cells backed, %.2f MiB mapped "
+                              "(dry memory plan retains full index capacity)",
+                              (long long) ss.disk_pooled->cells(), (double) ss.disk_pooled->mapped_bytes() / 1048576.0);
         }
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
             if (ss.kv_disk != nullptr) {

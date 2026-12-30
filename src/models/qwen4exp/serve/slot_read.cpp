@@ -21,6 +21,11 @@ int Engine::mtp_store_for_slot(int b) const {
 bool Engine::read_back(int b, int64_t positions, std::string& e) {
     kv_short = false;
     if (!slot_kv_usable_all(b, e)) return false;
+    if (const auto r = ensure_disk_pooled(b, positions); !r.ok()) {
+        kv_short = r.status == basalt::model::Status::Refused;
+        e = r.message;
+        return false;
+    }
     if (kv_floor <= 0) return true;
     bool lent = false;
     for (const PfPart& p : pf_parts) lent = lent || !p.lent.empty();

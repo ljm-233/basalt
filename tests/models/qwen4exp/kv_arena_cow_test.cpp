@@ -623,6 +623,24 @@ int main() {
     }
 #endif
 
+#ifdef BASALT_TEST_VMM_FAULTS
+    {
+        KvArena pooled;
+        const int64_t pages = (int64_t) (3 * gran / 512 + 4);
+        check(pooled.open({512, 512}, pages, 4, err, {1024, 1024}) && pooled.map(16, err),
+              "pooled-only two-array initial map");
+        const int64_t old_cells = pooled.cells();
+        const auto old_bytes = pooled.mapped_bytes();
+        reset_vmm_faults();
+        g_fail_map_only_at = 2;   // first array grew; second array's first new granule fails
+        check(!pooled.map(old_cells + 4, err) && g_map_only_hits == 1, "pooled second-array map failure");
+        reset_vmm_faults();
+        check((pooled.usable() && pooled.cells() == old_cells && pooled.mapped_bytes() == old_bytes) ||
+              (!pooled.usable() && pooled.cells() == 0 && pooled.mapped_bytes() == 0),
+              "pooled group rolls back all arrays or fails closed");
+        if (!pooled.usable()) check(!pooled.map(16, err), "poisoned pooled group rejects reuse");
+    }
+#endif
     check(cudaGetLastError() == cudaSuccess, "no sticky CUDA error");
     std::printf(fails == 0 ? "kv_arena_cow_test: ok\n" : "kv_arena_cow_test: %d failures\n", fails);
     return fails == 0 ? 0 : 1;

@@ -345,6 +345,22 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         ~KvDiskDirGuard() { basalt::core::qsa_set_kv_disk_dir(""); }
     } kv_disk_dir_guard;
     const bool no_spec = cli::normalize_speculation_options(o);
+    const bool pooled_vmm = basalt::core::exp_flag("kv_disk_pooled_vmm") == 1;
+    if (pooled_vmm && (!o.serve || !no_spec || o.spec != 1 || !a3b_pack || dense_pack ||
+                       o.kv != "nvfp4" || o.kv_disk.empty() || o.kv_resident <= 0 ||
+                       o.gpus.mode != basalt::program::GpuMode::One || o.gpus.cards.size() != 1 ||
+                       o.max_running != 1 || o.batch > 1 || o.expert_cache <= 0 ||
+                       o.kv_floor != 0 || o.vram_elastic || o.adapt_every != 0 || o.vision || !o.adapters.empty() ||
+                       !o.prefill_given || o.prefill_auto || o.prefill_chunk <= 0 || o.no_capture ||
+                       o.diag_batch_check || o.graph_only || o.gpu_only_full || o.gpu_stages)) {
+        basalt::log::error("basalt generate", "disk pooled VMM requires single-card, single-conversation NVFP4 disk "
+                           "serve, no drafts/adaptation/vision/adapters/elastic pools, fixed expert cache and prefill");
+        return 2;
+    }
+    basalt::core::qsa_set_disk_pooled_vmm(pooled_vmm);
+    struct DiskPooledGuard {
+        ~DiskPooledGuard() { basalt::core::qsa_set_disk_pooled_vmm(false); }
+    } disk_pooled_guard;
     basalt::core::layer_set_shared_early(true);
     {
         // the source tensors hold the PLE table (a pack without per-layer embeddings has neither it nor the layer's weights)
