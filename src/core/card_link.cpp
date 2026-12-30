@@ -1,4 +1,5 @@
 // src/core/card_link.cpp - see include/basalt/core/card_link.hpp.
+#include "basalt/core/alloc_receipt.hpp"
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
@@ -363,8 +364,10 @@ double probe_h2d_gbps(std::string* samples, const std::function<void()>& quiet) 
     constexpr int kMaxRounds = 16;
     void* h = nullptr;
     void* d = nullptr;
-    if (cudaMallocHost(&h, kBytes) != cudaSuccess) return -1.0;
-    if (cudaMalloc(&d, kBytes) != cudaSuccess) {
+    if (allocation_receipt("startup_link_probe", "cudaMallocHost", kBytes, 0,
+                           [&] { return cudaMallocHost(&h, kBytes); }) != cudaSuccess) return -1.0;
+    if (allocation_receipt("startup_link_probe", "cudaMalloc", kBytes, 0,
+                           [&] { return cudaMalloc(&d, kBytes); }) != cudaSuccess) {
         cudaFreeHost(h);
         return -1.0;
     }

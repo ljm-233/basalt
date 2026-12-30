@@ -1,4 +1,5 @@
 // src/core/loader.cpp - see loader.hpp.
+#include "basalt/core/alloc_receipt.hpp"
 #include "basalt/core/loader.hpp"
 
 #include "basalt/core/load_progress.hpp"
@@ -406,7 +407,8 @@ struct Loader::Impl {
 
     bool alloc(uint8_t*& alloc, uint8_t*& aligned, uint64_t bytes) {
         if (pinned) {
-            if (fail_pinned || cudaHostAlloc((void**) &alloc, (size_t) (bytes + kAlign), cudaHostAllocPortable) != cudaSuccess) {
+            if (fail_pinned || allocation_receipt("loader_staging", "cudaHostAlloc", bytes + kAlign, cudaHostAllocPortable,
+                [&] { return cudaHostAlloc((void**) &alloc, (size_t) (bytes + kAlign), cudaHostAllocPortable); }) != cudaSuccess) {
                 (void) cudaGetLastError();
                 alloc = nullptr;
                 return false;

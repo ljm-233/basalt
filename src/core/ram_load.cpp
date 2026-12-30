@@ -1,4 +1,5 @@
 // src/core/ram_load.cpp - the RAM tier's memory: allocation, pinning and registration.
+#include "basalt/core/alloc_receipt.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
@@ -156,11 +157,13 @@ namespace {
 cudaError_t register_ram(void* base, size_t bytes, unsigned flags, const uint8_t** device, const char*& operation) {
     operation = "cudaHostRegister";
     if (device) *device = nullptr;
-    const cudaError_t e = cudaHostRegister(base, bytes, flags);
+    const cudaError_t e = allocation_receipt("ram_registration", "cudaHostRegister", bytes, flags,
+        [&] { return cudaHostRegister(base, bytes, flags); });
     if (e != cudaSuccess || !device) return e;
     operation = "cudaHostGetDevicePointer";
     void* alias = nullptr;
-    const cudaError_t mapped = cudaHostGetDevicePointer(&alias, base, 0);
+    const cudaError_t mapped = allocation_receipt("ram_registration", "cudaHostGetDevicePointer", bytes, 0,
+        [&] { return cudaHostGetDevicePointer(&alias, base, 0); });
     if (mapped == cudaSuccess && alias) {
         *device = (const uint8_t*) alias;
         return cudaSuccess;
@@ -280,7 +283,9 @@ bool hold_ram(void* base, uint64_t bytes, std::string& note) {
         return lr.ok && lr.locked_bytes >= bytes;
     } else {
         // mapped: a card that gathers the table's rows itself reads this one registration (held_ram_device)
-        const cudaError_t e = cudaHostRegister(base, (size_t) bytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
+        const unsigned flags = cudaHostRegisterMapped | cudaHostRegisterPortable;
+        const cudaError_t e = allocation_receipt("hold_ram", "cudaHostRegister", bytes, flags,
+            [&] { return cudaHostRegister(base, (size_t) bytes, flags); });
         if (e == cudaSuccess) {
             note = "page-locked by the GPU driver";
             return true;

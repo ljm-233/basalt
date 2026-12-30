@@ -1,4 +1,5 @@
 // src/core/host_plan.cpp - see include/basalt/core/host_plan.hpp.
+#include "basalt/core/alloc_receipt.hpp"
 #include "basalt/core/host_plan.hpp"
 
 #include "basalt/platform/memory.hpp"
@@ -40,7 +41,8 @@ cudaError_t host_alloc(void** p, size_t bytes, unsigned flags) {
             g_held.erase(g_held.begin() + (std::ptrdiff_t) pick);
         }
     }
-    return cudaHostAlloc(p, bytes, flags);
+    return allocation_receipt("planned_staging", "cudaHostAlloc", bytes, flags,
+        [&] { return cudaHostAlloc(p, bytes, flags); });
 }
 
 uint64_t host_plan_bytes() {
