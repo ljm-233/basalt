@@ -2,6 +2,8 @@
 #include "run.hpp"
 #include "basalt/adapter/bank.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/core/expert_source.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
@@ -10,6 +12,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/platform/system.hpp"
 #include <algorithm>
 #include <atomic>
@@ -567,6 +570,9 @@ bool Prefill::Run::execute_grouped(bool& handled) {
 
     const int fmt = core::qsa_kv_format(q0);
     const bool disk_kv = q0.kv_disk != nullptr;
+    const bool disk_fp4 = disk_kv && fmt == basalt::kernels::kKvQ4;
+    const int64_t cap = disk_fp4 ? (int64_t) core::exp_flag("disk_group_qsa_cap") : 0;
+    const bool trace_io = disk_fp4 && core::exp_flag("disk_group_io") == 1;
 
     // Optionally spend spare post-reserve VRAM (never touching expert-cache slots) on temporary per-layer staging pools
     // sized only to this prompt's blocks. Fewer groups mean proportionally less host Rb traffic; when all QSA layers fit
@@ -576,7 +582,8 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     temp_slab.grouped_drain = &grouped_drain;
     if (disk_kv && total_qsa > 1) {
         const int64_t prompt_pages = std::min<int64_t>(q0.n_pages, (pos0 + n + s.page_size - 1) / s.page_size);
-        if (!temp_slab.allocate(m.device, m.cs, m.history_copy, ss.kv_disk, q0, s, prompt_pages, total_qsa - 1,
+        const int64_t max_extra = disk_group_extra_limit(total_qsa, cap);
+        if (!temp_slab.allocate(m.device, m.cs, m.history_copy, ss.kv_disk, q0, s, prompt_pages, max_extra,
                                 owner.stage_reserve_bytes, err)) {
             handled = true;
             return false;
@@ -751,6 +758,20 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                           (double) temp_slab.bytes / 1048576.0);
     }
 
+    // Logical counters only. Sample at existing group boundaries, without synchronizing extra work.
+    const auto* file = trace_io ? dynamic_cast<const core::FileExpertSource*>(m.src) : nullptr;
+    struct GroupIo {
+        basalt::kernels::KvDiskCounters kv;
+        PrefillStats stats;
+        uint64_t ple, file_bytes;
+        int64_t reads, file_reads, ram_reads;
+    };
+    const auto snapshot = [&]() -> GroupIo {
+        return {q0.kv_disk->counters(), owner.stats(), ss.ple.table ? ss.ple.table->bytes_read() : 0,
+                file ? file->file_read_bytes() : 0, file ? file->reads() : 0,
+                file ? file->file_reads() : 0, file ? file->ram_reads() : 0};
+    };
+
     for (const SuperWindow& win : plan.windows) {
         const size_t w_chunks = win.chunk_end - win.chunk_begin;
         const int64_t win_pos0 = pos0 + win.tok_begin;
@@ -794,6 +815,8 @@ bool Prefill::Run::execute_grouped(bool& handled) {
             const bool is_last = (gi + 1 == groups.size());
             if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
 
+            const GroupIo before = trace_io ? snapshot() : GroupIo{};
+            int hot[3] = {}, sampled[3] = {};
             const int64_t grp_qsa_count = grp.qsa_end - grp.qsa_begin;
             bool grp_has_staged_qsa = false;
             for (int64_t ord = grp.qsa_begin; ord < grp.qsa_end; ++ord) {
@@ -869,6 +892,22 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                 }
                 if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
 
+                // Same two IDs per layer at entry to chunks 0, 1 and last, independent of group width.
+                // Skip GPU/RAM copies. A partial or unknown mapping is not counted as fully hot.
+                if (file && m.host_res && g.n_expert > 0 && (k < 2 || k + 1 == w_chunks)) {
+                    const int slot = k < 2 ? (int) k : 2;
+                    for (int64_t l = grp.lb; l < grp.le; ++l) {
+                        for (int j = 0; j < 2; ++j) {
+                            const int64_t e = (37 * l + 131 * j + 17) % g.n_expert;
+                            if (m.host_res[l * g.n_expert + e] >= 0) continue;
+                            uint64_t bytes = 0;
+                            const bool ready = file->mapped_cache_hot(l, e, bytes);
+                            if (!bytes) continue;
+                            ++sampled[slot];
+                            if (ready) ++hot[slot];
+                        }
+                    }
+                }
                 const size_t ci = win.chunk_begin + k;
                 const int parity = (int) (k & 1);
                 uint16_t* const rb_slot =
@@ -1050,6 +1089,31 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                 } else if (m.history_busy) {
                     if (!m.sync_history_copy(err)) return false;
                 }
+            }
+            if (trace_io) {
+                const auto after = snapshot();
+                const auto& a = before.kv;
+                const auto& b = after.kv;
+                basalt::log::info("basalt prefill",
+                    "disk_group_io pos=%lld group=%zu lb=%lld le=%lld chunks=%zu file_src=%d "
+                    "kv_read_B=%llu kv_write_B=%llu disk_reads=%llu disk_writes=%llu read_batches=%llu "
+                    "write_batches=%llu ring=%llu pf_reads=%llu pf_hits=%llu pf_batches=%llu "
+                    "ple_B=%llu file_B=%llu reads=%lld file_reads=%lld ram_reads=%lld "
+                    "streamed=%lld dma=%lld resident=%lld host_ms=%.3f hot0=%d/%d hot1=%d/%d hot_last=%d/%d",
+                    (long long) win_pos0, gi, (long long) grp.lb, (long long) grp.le, w_chunks, int(file != nullptr),
+                    (unsigned long long) (b.bytes_read - a.bytes_read), (unsigned long long) (b.bytes_written - a.bytes_written),
+                    (unsigned long long) (b.disk_reads - a.disk_reads), (unsigned long long) (b.disk_writes - a.disk_writes),
+                    (unsigned long long) (b.read_batches - a.read_batches), (unsigned long long) (b.write_batches - a.write_batches),
+                    (unsigned long long) (b.ring_copies - a.ring_copies), (unsigned long long) (b.prefetch_reads - a.prefetch_reads),
+                    (unsigned long long) (b.prefetch_hits - a.prefetch_hits), (unsigned long long) (b.prefetch_batches - a.prefetch_batches),
+                    (unsigned long long) (after.ple - before.ple), (unsigned long long) (after.file_bytes - before.file_bytes),
+                    (long long) (after.reads - before.reads), (long long) (after.file_reads - before.file_reads),
+                    (long long) (after.ram_reads - before.ram_reads),
+                    (long long) (after.stats.experts_streamed - before.stats.experts_streamed),
+                    (long long) (after.stats.experts_dma - before.stats.experts_dma),
+                    (long long) (after.stats.experts_resident - before.stats.experts_resident),
+                    after.stats.ms_experts_host - before.stats.ms_experts_host,
+                    hot[0], sampled[0], hot[1], sampled[1], hot[2], sampled[2]);
             }
         }
     }

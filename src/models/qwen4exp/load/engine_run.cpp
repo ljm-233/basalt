@@ -345,6 +345,16 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         ~KvDiskDirGuard() { basalt::core::qsa_set_kv_disk_dir(""); }
     } kv_disk_dir_guard;
     const bool no_spec = cli::normalize_speculation_options(o);
+    const bool disk_group_exp = basalt::core::exp_flag("disk_group_qsa_cap") > 0 ||
+                                basalt::core::exp_flag("disk_group_io") == 1;
+    if (disk_group_exp && (!o.serve || !a3b_pack || dense_pack || o.kv != "nvfp4" || o.kv_disk.empty() ||
+                           o.kv_resident <= 0 || o.kv_resident >= o.max_context ||
+                           o.gpus.mode != basalt::program::GpuMode::One || o.gpus.cards.size() != 1 ||
+                           o.max_running != 1 || o.batch > 1)) {
+        basalt::log::error("basalt generate", "disk group experiments require single-card, single-conversation "
+                           "A3B NVFP4 disk serve with a streamed context");
+        return 2;
+    }
     const bool pooled_vmm = basalt::core::exp_flag("kv_disk_pooled_vmm") == 1;
     const bool pooled_adapt = basalt::core::exp_flag("kv_disk_pooled_vmm_adapt") == 1;
     if (pooled_adapt && (!pooled_vmm || o.adapt_every != 3 || o.adapt_swaps != 48 || o.adapt_decay != 0.98f)) {

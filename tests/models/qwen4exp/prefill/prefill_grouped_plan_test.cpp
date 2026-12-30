@@ -17,6 +17,22 @@ int fail(const char* msg, int line) {
 
 #define CHECK(cond) do { if (!(cond)) return fail(#cond, __LINE__); } while (0)
 
+int test_disk_group_cap() {
+    CHECK(disk_group_extra_limit(0, 0) == 0);
+    CHECK(disk_group_extra_limit(1, 10) == 0);
+    CHECK(disk_group_extra_limit(10, 0) == 9);
+    CHECK(disk_group_extra_limit(10, 1) == 0);
+    CHECK(disk_group_extra_limit(10, 10) == 9);
+    CHECK(disk_group_extra_limit(10, 11) == 9);
+    for (int cap : {0, 1, 3, 10, 11}) {
+        const auto groups = build_layer_groups(0, 40, 4, 1 + disk_group_extra_limit(10, cap));
+        CHECK(groups.size() == (cap == 1 ? 10u : cap == 3 ? 4u : 1u));
+        CHECK(groups.front().lb == 0 && groups.back().le == 40);
+        for (size_t i = 1; i < groups.size(); ++i) CHECK(groups[i - 1].le == groups[i].lb);
+    }
+    return 0;
+}
+
 int test_build_layer_groups() {
     // Qwen4-35B-A3B: 40 layers, qsa_interval = 4 -> 10 groups [0..4), [4..8), ..., [36..40)
     const auto g40 = build_layer_groups(0, 40, 4);
@@ -204,6 +220,7 @@ int test_plan_crossover() {
 }  // namespace
 
 int main() {
+    if (test_disk_group_cap() != 0) return 1;
     if (test_build_layer_groups() != 0) return 1;
     if (test_tap_write_layer() != 0) return 1;
     if (test_host_budget() != 0) return 1;
