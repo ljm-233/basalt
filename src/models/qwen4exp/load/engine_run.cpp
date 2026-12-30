@@ -345,6 +345,16 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         ~KvDiskDirGuard() { basalt::core::qsa_set_kv_disk_dir(""); }
     } kv_disk_dir_guard;
     const bool no_spec = cli::normalize_speculation_options(o);
+    if (basalt::core::exp_flag("mmq_ready_lookahead") == 1 &&
+        (!o.serve || !no_spec || o.spec != 1 || !a3b_pack || dense_pack || o.kv != "nvfp4" ||
+         !o.kv_disk.empty() || o.kv_resident != 0 || o.gpus.mode != basalt::program::GpuMode::One ||
+         o.gpus.cards.size() != 1 || o.max_running != 1 || o.batch > 1 || o.vision || !o.adapters.empty() ||
+         o.prefill_cpu_share != 0 || !o.prefill_given || o.prefill_auto || o.prefill_chunk <= 0 ||
+         basalt::core::exp_flag("stager_ready_wait") != 1)) {
+        basalt::log::error("basalt generate", "MMQ ready lookahead requires single-card, single-conversation resident "
+                           "NVFP4 no-spec serve, fixed prefill, no CPU share/vision/adapters and stager_ready_wait=1");
+        return 2;
+    }
     const bool disk_group_exp = basalt::core::exp_flag("disk_group_qsa_cap") > 0 ||
                                 basalt::core::exp_flag("disk_group_io") == 1;
     if (disk_group_exp && (!o.serve || !a3b_pack || dense_pack || o.kv != "nvfp4" || o.kv_disk.empty() ||

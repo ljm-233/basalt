@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "mmq_ready_lookahead.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -87,8 +88,49 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
         size_t staged = 0;
         // staged this far ahead, a slot is copied into again only after the group that read it
         const size_t lookahead = STAGE - MMQ_GROUP - 1;
+        bool ready_ahead = core::exp_flag("mmq_ready_lookahead") == 1 && in_place && !mx8_l &&
+            mmq_gt == GGML_TYPE_IQ3_XXS && mmq_ut == GGML_TYPE_IQ3_XXS && mmq_dt == GGML_TYPE_IQ4_NL &&
+            !chunk.expert_steps && !m.tp_sync && !ppc && !m.ring_peer && !m.remote_res && order_peer.empty() &&
+            !rows_cpu && !n_cpu && !cpu_fut.valid() && rows_local == T * K && first_stage && LB == 0 &&
+            LE == g.n_layers && chunk.c_lb == LB && chunk.c_le == LE && !ss.kv_disk && ahead_n == 0 &&
+            g.n_layers == 40 && g.n_expert == 256 && m.stager && m.stager->ready_wait && m.host_res && m.cache;
+        uint32_t ready_gen = 0;
+        if (ready_ahead) {
+            const auto& st = *m.stager;
+            const auto head = st.head.load(std::memory_order_acquire);
+            ready_gen = uint32_t(head >> 32);
+            size_t jobs = 0;
+            // Reject mixed/pinned/peer staging and empty starts; their original walk remains unchanged.
+            for (size_t j = 0; ready_ahead && j < order.size(); ++j) {
+                const int job = job_of[j];
+                if (job < 0) {
+                    ready_ahead = m.host_res[(size_t) l * m.g->n_expert + order[j]] >= 0;
+                } else {
+                    ready_ahead = st.kRing > 0 && (size_t) job == jobs && jobs < st.jobs.size() &&
+                        jobs < st.ready_cap && st.jobs[jobs].fd >= 0 &&
+                        (size_t) (job % st.kRing) < st.pinned.size() && st.pinned[job % st.kRing];
+                    ++jobs;
+                }
+            }
+            ready_ahead = ready_ahead && ready_gen == st.gen && jobs > 0 && jobs == st.jobs.size() &&
+                jobs == ((head >> 16) & 0xffffu) && st.issued.load(std::memory_order_acquire) == 0;
+        }
         for (size_t j = 0; j < order.size(); ++j) {
             while (staged < order.size() && staged <= j + lookahead) {
+                if (ready_ahead && mmq_ahead_future(j, staged, MMQ_GROUP)) {
+                    const auto& st = *m.stager;
+                    if (const cudaError_t e = st.status(&a_stop); e != cudaSuccess) {
+                        err = std::string("prefill: expert host buffer readiness: ") + cudaGetErrorString(e);
+                        return false;
+                    }
+                    if (uint32_t(st.head.load(std::memory_order_acquire) >> 32) != ready_gen) {
+                        err = "prefill: expert staging generation changed during the MMQ walk";
+                        return false;
+                    }
+                    const int job = job_of[staged];
+                    if (job >= 0 && !mmq_ahead_ready(st.ready[(size_t) job].load(std::memory_order_acquire)))
+                        break; // do not block this group's submission on an unready future group
+                }
                 if (!stage_one(staged)) return false;
                 ++staged;
             }
