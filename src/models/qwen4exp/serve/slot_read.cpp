@@ -4,10 +4,12 @@
 #include "prompt_read.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
+#include "medium_read.hpp"
 #include "../prefill/mmq_wait_diag.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include <cerrno>
+#include <chrono>
 #include <optional>
 
 #include <algorithm>
@@ -30,6 +32,20 @@ bool mmq_enabled() noexcept {
 bool ready_profile_on() noexcept {
     static const bool on = [] {
         try { return basalt::core::exp_flag("stager_wait_profile") == 1; }
+        catch (...) { return false; }
+    }();
+    return on;
+}
+bool medium_read_window_on() noexcept {
+    static const bool on = [] {
+        try { return basalt::core::exp_flag("medium_read_window") == 1; }
+        catch (...) { return false; }
+    }();
+    return on;
+}
+bool medium_read_diag_on() noexcept {
+    static const bool on = [] {
+        try { return basalt::core::exp_flag("medium_read_diag") == 1; }
         catch (...) { return false; }
     }();
     return on;
@@ -95,6 +111,7 @@ bool Engine::read_back(int b, int64_t positions, std::string& e) {
 // Positions [r.pos, r.pos + r.n_tokens) of the slot's prompt.  `r.tokens - r.pos` is the prompt from its first token (the
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, Session* self) {
+    using MediumClock = std::chrono::steady_clock;
     solo_leave(e);
     // tensor mode: both ranks' open commits land before the read binds the slot on either card
     if (tp.active && (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)))) return 1;
@@ -255,10 +272,79 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     // a short part (the new message of a chat that continues from a checkpoint, the assistant header) goes through the verify
     // windows, S tokens at a time: the batched path has a high fixed cost per run however few tokens it has, and lends slots it must
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
-    const bool window = self != nullptr && !has_mixed_images && r.n_tokens <= o.short_read &&
-                        read_windows_ok(r.pos, r.pos + r.n_tokens);
+    const bool existing_short = self != nullptr && !has_mixed_images && r.n_tokens <= o.short_read &&
+                                read_windows_ok(r.pos, r.pos + r.n_tokens);
+    const bool medium_diag_on = medium_read_diag_on();
+    const bool medium_flag = medium_read_window_on();
+    const bool medium_check = medium_flag || medium_diag_on;
+    MediumReadFacts medium_facts;
+    if (medium_check) {
+        medium_facts.experiment_window = medium_flag;
+        medium_facts.short_window = existing_short;
+        medium_facts.has_self = self != nullptr;
+        medium_facts.mixed_images = has_mixed_images;
+        medium_facts.short_read = o.short_read;
+        medium_facts.n_tokens = r.n_tokens;
+        medium_facts.total_tokens = r.total_tokens;
+        medium_facts.windows_ok = existing_short;
+        if (!existing_short && self != nullptr && !has_mixed_images &&
+            medium_read_length_ok(o.short_read, r.n_tokens))
+            medium_facts.windows_ok = read_windows_ok(r.pos, r.pos + r.n_tokens);
+        medium_facts.restored_prefix = r.medium_read_prefix && r.pos > 0;
+        medium_facts.single_gpu = !multi_gpu && stages.empty() && pstages.empty();
+        medium_facts.no_spec = no_spec && !mtp_on && !df_on && !dm_on && !batch_spec;
+        medium_facts.text_only = !has_mixed_images && r.n_images == 0 &&
+                                 sp.embd_rows == nullptr && !own_table &&
+                                 (mrope_host.empty() || (vis_slot[(size_t) b].imgs.empty() &&
+                                                          vis_slot[(size_t) b].range == 0));
+        medium_facts.no_adapter = adapter_of(b) < 0;
+        medium_facts.no_peer_tp = !tp.active && !peer.valid() && xpeers.empty();
+        medium_facts.no_turns = !turns;
+        medium_facts.no_other_requests = !read_others_.load(std::memory_order_relaxed) &&
+                                         slots_running_ <= 1 && !r.others && !r.beside && !r.between &&
+                                         !mail_.on();
+        medium_facts.single_slot = o.batch <= 1 && b == 0 && self != nullptr && self->slot() == b &&
+                                   (bslot_ss.empty() || (bslot_ss.size() == size_t{1} &&
+                                                         bslot_ss[0].size() <= size_t{1})) &&
+                                   medium_facts.no_other_requests;
+        bool loan_safe = !loan_part_complete_ && !loan_return_.state.active() && !loan_return_.residency_pending &&
+                         pending.empty() && xq.empty() && !ba_job && xq_stage == 0;
+        for (const PfPart& p : pf_parts) loan_safe = loan_safe && p.lent.empty();
+        medium_facts.safe_loan = loan_safe;
+    }
+    const MediumReadChoice medium_choice = medium_check
+        ? choose_medium_read(medium_facts)
+        : (existing_short ? MediumReadChoice::ShortWindow : MediumReadChoice::Prompt);
+    const bool window = medium_choice != MediumReadChoice::Prompt;
+    const auto medium_path_t0 = medium_diag_on ? MediumClock::now() : MediumClock::time_point{};
+    int64_t medium_windows_done = 0;
+    double medium_return_ms = -1.0, medium_windows_ms = -1.0;
+    const auto medium_log = [&](bool ok) {
+        if (!medium_diag_on) return;
+        const int saved = errno;
+        try {
+            const double path_ms = std::chrono::duration<double, std::milli>(
+                MediumClock::now() - medium_path_t0).count();
+            basalt::log::info("basalt serve",
+                "medium read diag: pos=%lld n=%d total=%d more=%d rows_after=%lld short_read=%lld"
+                " path=%s ok=%d restored=%d short=%d try=%d windows_ok=%d single_gpu=%d single_slot=%d"
+                " no_spec=%d text=%d no_adapter=%d no_peer_tp=%d no_turns=%d no_others=%d loan_safe=%d"
+                " windows=%lld return_ms=%.3f windows_ms=%.3f path_ms=%.3f",
+                (long long) r.pos, r.n_tokens, r.total_tokens, int(r.more), (long long) r.rows_after,
+                (long long) o.short_read, medium_read_choice_name(medium_choice), int(ok),
+                int(medium_facts.restored_prefix), int(existing_short), int(medium_facts.experiment_window),
+                int(medium_facts.windows_ok), int(medium_facts.single_gpu), int(medium_facts.single_slot),
+                int(medium_facts.no_spec), int(medium_facts.text_only), int(medium_facts.no_adapter),
+                int(medium_facts.no_peer_tp), int(medium_facts.no_turns), int(medium_facts.no_other_requests),
+                int(medium_facts.safe_loan), (long long) medium_windows_done, medium_return_ms,
+                medium_windows_ms, path_ms);
+        } catch (...) {
+        }
+        errno = saved;
+    };
     if (!mrope_host.empty() && vis_slot[(size_t) b].range != 0 &&
         !vis_ensure(b, r.pos + r.n_tokens, window, e)) {
+        medium_log(false);
         sp.should_stop = nullptr;
         read_no_split_ = false;
         return 1;
@@ -268,7 +354,16 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
         // CPU-backed path can use the cache a batch at a time as the returned slots become resident.
         // The prompt's routes stay with the read for its usage seed, so this return goes in profile order.
         PromptRead back(*this, nullptr, nullptr, 0, b);
-        return back.finish({}, e) && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
+        if (!medium_diag_on)
+            return back.finish({}, e) && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
+        const auto ret0 = MediumClock::now();
+        const bool back_ok = back.finish({}, e);
+        medium_return_ms = std::chrono::duration<double, std::milli>(MediumClock::now() - ret0).count();
+        if (!back_ok) return false;
+        const auto win0 = MediumClock::now();
+        const bool ok_windows = read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e, &medium_windows_done);
+        medium_windows_ms = std::chrono::duration<double, std::milli>(MediumClock::now() - win0).count();
+        return ok_windows;
     };
     const auto read_prompt = [&] {
         PromptRead rd(*this, &view, ids, last, b);
@@ -312,6 +407,7 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
         mmq_part(*part, r.n_tokens, window, ok);
     }
     claim_guard.set_keep(ok);   // a completed read's claim stays for read_finish; a failed read rolls it back
+    medium_log(ok);
     return ok ? 0 : 1;
 }
 
@@ -325,7 +421,9 @@ bool Engine::read_windows_ok(int64_t a, int64_t b) const {
 // tokens [a, b) of the slot through its session's windows (solo when it runs alone, else one-segment batch windows: no loan
 // of the cache and no stall of a window's worth of other slots): every token is committed and the picks are discarded, then the
 // draft layer takes the windows' residuals
-bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e) {
+bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e,
+                          int64_t* windows_done) {
+    if (windows_done != nullptr) *windows_done = 0;
     basalt::model::ModelSession* ms = &self;
     // without a drafter S is 1, so a read alone would take one token a window: it takes the solo windows' full width, whose
     // graphs warm_graphs captured. A row's bits do not depend on its window's width.
@@ -363,12 +461,15 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
             if (!ok) return false;
         }
         q += T;
+        if (windows_done != nullptr) ++*windows_done;
         if (r.progress) r.progress((int) (q - a));
     }
     return ver.wait_commit(e);
 }
 
 bool Engine::read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_tokens, std::string& e) {
+    const bool medium_diag = medium_read_diag_on();
+    const auto medium_t0 = medium_diag ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     reading_claims.finish(b);
     sp.set_ple_warm(nullptr, 0, 0, 0);
     if (!drive.d.usage.empty() && stages.empty() && !sp.route_hist_take(hist, hist_tokens)) hist.clear();
@@ -378,6 +479,17 @@ bool Engine::read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_token
         try {
             basalt::log::info("basalt prefill", "mmq_wait end=%llu release_ok=%d", part_seq, int(released));
         } catch (...) {}
+        errno = saved;
+    }
+    if (medium_diag) {
+        const int saved = errno;
+        try {
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - medium_t0).count();
+            basalt::log::info("basalt serve", "medium read finish: slot=%d release_ok=%d ms=%.3f",
+                              b, int(released), ms);
+        } catch (...) {
+        }
         errno = saved;
     }
     return released;

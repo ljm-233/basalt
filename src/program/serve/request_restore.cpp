@@ -234,6 +234,7 @@ Flow Request::restore() {
     }
     resume = 0;
     from_live = false;
+    medium_read_prefix = false;
     // the slot this request reads into: its own conversation is `live` already
     own_slot = in_slot ? slot_b : runtime_.slot0_solo() ? 0 : -1;
     // every source checks its own adapter: a parked conversation may hold the wanted one when the live
@@ -659,6 +660,8 @@ Flow Request::restore() {
     // came, reasoning and all) leaves the anchor where the run began; any other starts a run at its own turn end
     turn_anchor = !from_live || resume == 0 || (slot_source >= 0 && slot_ck != nullptr);
     read_from = resume;
+    // Only a genuinely restored prefix, not a fresh prompt's later chunk or a BYIELD continuation.
+    medium_read_prefix = resume > 0 && !resumed_partial && !resumed_from0 && resumed_chunk == 0 && !own_partial;
     drop_stale_reuse();   // another session may have overwritten the cells since
     runtime_.conversations->limit_reuse(read_from);
     runtime_.pp_total = n;

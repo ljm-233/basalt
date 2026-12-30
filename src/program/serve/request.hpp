@@ -127,6 +127,8 @@ protected:
     int64_t admit_reused_{-1};   ///< prefix tokens already known reused when admit_room() runs (-1: query held_tokens)
     Clock::time_point restore_t0{};
     int64_t read_from{};
+    /// restore() left a validated prompt prefix and the first read after it is eligible for the medium-read experiment.
+    bool medium_read_prefix{};
 
     // per-request sampling (greedy when temperature is absent)
     basalt::kernels::SamplerParams req_sp{};

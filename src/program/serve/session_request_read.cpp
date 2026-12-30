@@ -538,6 +538,13 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
             pr.more = end < n - 1;
+            // Opt-in medium-read hint: only the first text segment after a genuinely restored prefix, and only
+            // for an ordinary text request.  The engine independently verifies its own slot/loan/drafter scope.
+            pr.medium_read_prefix = medium_read_prefix && read_from > 0 && at == read_from &&
+                                    !req_decode_only && req_adapter == 0 && !geni && !batch_first &&
+                                    ppl == nullptr && req_ppl < 0 && req_score < 0 && req_reply < 0 && req_gprompt < 0 &&
+                                    !req_bias_present && runtime_.req_imgs.empty() && blocks_.empty() &&
+                                    !runtime_.halted();
             if (as_text || next_block_ >= blocks_.size()) pr.rows_after = part_end - end;   // a stride does not end the part
             std::vector<basalt::model::PrefillImageSpan> spans;   // the pictures' rows in [at, end)
             for (size_t i = next_block_; as_text && i < blocks_.size() && blocks_[i].at < end; ++i) {
