@@ -24,17 +24,21 @@ constexpr int kFullRing = 1 << 20;
 }  // namespace
 
 struct Engine::LoanEvents {
+    Engine& rt;
     LoanReturn& job;
     std::string error;
     bool copy_failed;
 
     // Snapshot the worker's error after acquiring done; reading its tail requires joining.
-    explicit LoanEvents(LoanReturn& job)
-        : job(job), copy_failed(job.done.load(std::memory_order_acquire) && !job.copy_error.empty()) {}
+    explicit LoanEvents(Engine& rt, LoanReturn& job)
+        : rt(rt), job(job), copy_failed(job.done.load(std::memory_order_acquire) && !job.copy_error.empty()) {
+        rt.adapt_ok(!copy_failed, "asynchronous prompt loan worker");
+    }
 
     bool failed() const { return copy_failed || !error.empty(); }
     void remember(cudaError_t status) {
         if (status == cudaSuccess) return;
+        rt.adapt_ok(false, "asynchronous prompt loan fence");
         if (error.empty()) error = cudaGetErrorString(status);
         (void) cudaGetLastError();
     }
@@ -58,6 +62,7 @@ struct Engine::LoanEvents {
         if (!job.worker.joinable()) return;
         job.worker.join();
         copy_failed = !job.copy_error.empty();
+        rt.adapt_ok(!copy_failed, "asynchronous prompt loan worker join");
         if (!copy_failed || job.tail != nullptr) {
             const size_t recorded = job.recorded.load(std::memory_order_relaxed);
             cudaEvent_t last = job.tail;
@@ -312,16 +317,19 @@ void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
 
 bool Engine::finish_loan_return(bool wait, std::string& e) {
     LoanReturn& job = loan_return_;
+    adapt_ok(job.failed.empty(), "latched asynchronous prompt loan failure");
     if (auto latched = latched_loan_return_error(wait, o.batch > 1, job.failed)) {
         e = *latched;
         return false;
     }
     if (!job.state.active() && !job.residency_pending) return true;
     const basalt::core::OnDevice on(0);
+    adapt_ok(on.ok(), "prompt loan device selection");
     cudaError_t upload_error = cudaSuccess;
     auto upload = [&] {
         const cudaError_t status = res_put(d_res);
         job.residency_pending = status != cudaSuccess;
+        adapt_ok(!job.residency_pending, "prompt loan residency publication");
         if (job.residency_pending) {
             if (upload_error == cudaSuccess) upload_error = status;
             (void) cudaGetLastError();
@@ -333,13 +341,14 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
     if (!job.state.active()) {
         if (upload()) return true;
     } else {
-        LoanEvents events(job);
+        LoanEvents events(*this, job);
         const size_t total = job.state.entries.size();
         if (const auto restored = job.state.finish(wait, events, host_res, upload)) {
             const std::string& copy_error = job.copy_error.empty() ? events.error : job.copy_error;
             copy_failed = !copy_error.empty();
             copy_error_text = copy_error;
             if (copy_failed) job.failed = copy_error;
+            adapt_ok(!copy_failed, "asynchronous prompt loan copy");
             if (!copy_error.empty() || upload_error != cudaSuccess) {
                 basalt::log::warn("basalt batch", "async loan return: %zu/%zu slots landed; copies: %s; residency: %s",
                                   *restored, total, copy_error.empty() ? "ok" : copy_error.c_str(),
