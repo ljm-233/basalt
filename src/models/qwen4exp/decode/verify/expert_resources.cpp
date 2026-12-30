@@ -179,7 +179,12 @@ bool Verifier::dm_init(std::string& err) {
         ok = cudaMalloc((void**) &d->route_counts, 8 * 8) == cudaSuccess && cudaMemset(d->route_counts, 0, 8 * 8) == cudaSuccess;
     if (!ok) { err = "verify: device-planned MoE buffers"; return false; }
     d->rows_words = (size_t) (T * K * N);
-    d->tags = d->wstat == nullptr;
+    // Isolate the existing independent wait from its timing counters, on the single-card native tail only.
+    const bool independent_wait = d->wstat == nullptr && !peers && !split && !float_rows &&
+                                  basalt::core::exp_flag("dm_independent_wait", 0) == 1.0;
+    d->tags = d->wstat == nullptr && !independent_wait;
+    if (independent_wait)
+        basalt::log::info("basalt verify", "device-planned MoE independent wait active (no wait statistics)");
     d->pexl = float_rows && peers;
     d->shadow0.assign((size_t) LE, INT32_MIN);
     d->shadow1.assign((size_t) LE, -1);
