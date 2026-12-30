@@ -2,6 +2,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -150,6 +151,9 @@ void ExpertPool::diag(std::FILE* f) const {
 
 ExpertPool::ExpertPool(int n_workers, int low_workers, PoolAffinity affinity)
     : affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
+    // Configure before any worker starts; keep the old 20 ms default.
+    if (basalt::core::exp_flag("expert_pool_early_sleep", 0) == 1.0)
+        spin_before_sleep_ = std::chrono::milliseconds(1);
     n_ = n_workers;
     if (n_ < 1) n_ = 1;
     active_.store(n_);
