@@ -37,6 +37,7 @@ std::string vram_free_note();
 // A running-state checkpoint's bytes over every session (the primary, each split stage, and the TP peer when active,
 // plus the running-state head) and the whole-state block size the checkpoint pool reserves page-locked blocks of
 // (0: none, if the checkpoint is too small to pool).
+bool exact_checkpoint_experiment();
 void checkpoint_parts(const basalt::core::ModelGeometry& g, const basalt::core::SessionState& ss,
                       const std::vector<std::unique_ptr<GpuStage>>& stages, const basalt::core::SessionState* tp_ss,
                       uint64_t& bytes, std::vector<uint64_t>& parts);

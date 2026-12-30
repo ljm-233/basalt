@@ -1,3 +1,4 @@
+#include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
@@ -12,6 +13,10 @@ int fatal_start_error(const std::string& text) {
     basalt::log::error("basalt", "%s", text.c_str());
     return 1;
 }
+bool exact_checkpoint_experiment() {
+    return basalt::core::diagnostics().exp.count("checkpoint_pool_lazy") != 0;
+}
+
 void checkpoint_parts(const basalt::core::ModelGeometry& g, const basalt::core::SessionState& ss,
                       const std::vector<std::unique_ptr<GpuStage>>& stages, const basalt::core::SessionState* tp_ss,
                       uint64_t& bytes, std::vector<uint64_t>& parts) {

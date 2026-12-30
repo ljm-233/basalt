@@ -32,6 +32,17 @@ Runtime::~Runtime() {
         ckd_finish();
     }
     if (basalt::core::trace::Recorder::get().running()) basalt::core::trace::Recorder::get().stop();
+    if (basalt::core::diagnostics().exp.count("checkpoint_pool_lazy")) {
+        using Pool = basalt::core::CheckpointBytes::allocator_type;
+        const auto a = Pool::exact_accounting();
+        if (a.block_bytes)
+            basalt::log::info("basalt serve", "checkpoint pool final accounting: %zu logical bytes, %zu committed, "
+                              "%zu tracked locked, %zu quarantined; ordinary overflow %zu bytes, peak %zu bytes, "
+                              "%zu allocations, %zu refused; %zu saves refused, %zu pins refused, %zu unregisters refused",
+                              Pool::logical_reserved_bytes(), Pool::reserved_bytes(), Pool::locked_bytes(), a.quarantined_bytes,
+                              a.overflow_bytes, a.overflow_peak, a.overflow_allocs, a.overflow_refused,
+                              a.save_refused, a.pin_refused, a.unpin_refused);
+    }
 }
 
 void Runtime::wake_park_prefault() {
@@ -490,6 +501,35 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
     trim_check_pool(false, saved_turn);
 }
 
+bool Runtime::resize_checkpoint(basalt::core::CheckpointBytes& out, size_t bytes, std::string& error) {
+    using Pool = basalt::core::CheckpointBytes::allocator_type;
+    if (!basalt::core::diagnostics().exp.count("checkpoint_pool_lazy")) {
+        out.resize(bytes);
+        return true;
+    }
+    if (!Pool::exact_accounting().block_bytes) {
+        error = "exact checkpoint pool has no reservation";
+        return false;
+    }
+    const size_t before = Pool::reserved_bytes();
+    const auto t0 = Clock::now();
+    if (check_pool == 0) {
+        error = "exact checkpoint pool is disabled";
+        return false;
+    }
+    if (!Pool::resize_checkpoint(out, bytes)) {
+        error = std::string("exact checkpoint pool: ") + Pool::save_refusal();
+        return false;
+    }
+    const size_t committed = Pool::reserved_bytes();
+    if (committed > before)
+        basalt::log::info("basalt serve", "lazy checkpoint pool: %.1f MiB committed, %.1f MiB page-locked "
+                          "(+%.1f MiB in %.1f ms)", (double) committed / 1048576.0,
+                          (double) Pool::locked_bytes() / 1048576.0, (double) (committed - before) / 1048576.0,
+                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    return true;
+}
+
 bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvCheckpoint::Source source, const int32_t* ids,
                             std::vector<ImgKey> imgs, ConvCheckpoint& c) {
     c.source = source;
@@ -502,7 +542,10 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
         state_refused = true;
         return false;
     }
-    c.state_a.resize(rs.bytes());
+    if (!resize_checkpoint(c.state_a, rs.bytes(), err)) {
+        state_refused = true;
+        return false;
+    }
     std::memcpy(c.state_a.data(), rs.head.data(), rs.head.size());
     // A failed later card or a C++ allocation exception must settle every part keyed to this
     // local checkpoint before its owner can unwind. This guard precedes the first submission.

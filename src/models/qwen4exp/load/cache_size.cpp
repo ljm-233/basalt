@@ -313,6 +313,9 @@ int cache_size(Context& context) {
                 // the load reserves the solo chain's whole running-state blocks before the RAM copy plans; the serve
                 // start tops the pool up to the slots' count after it, and those blocks are mapped too
                 const uint64_t limit = (uint64_t) o.checkpoint_pool_mib << 20;
+                if (exact_checkpoint_experiment() && (bytes != lb.checkpoint || bytes < basalt::core::CheckpointBytes::allocator_type::kMinBytes ||
+                                                       parts.size() != 1 || parts[0] != bytes))
+                    return fatal_start_error("exact checkpoint pool: geometry and live reservation sizes differ");
                 const CheckpointBlocks cb = checkpoint_blocks(bytes, parts, limit, o.prompt_cache, 0);
                 pf.checkpoints = cb.pinned;
                 pf.checkpoint_topup = checkpoint_topup(parts, cb.keep, bytes, limit, o.prompt_cache, o.batch);

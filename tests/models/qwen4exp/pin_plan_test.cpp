@@ -107,6 +107,12 @@ int main() {
           "mixed-size reservations count keep per piece, never combine partial states");
     check(checkpoint_states_held({2 * u}, 1, u) == 1 && checkpoint_states_held({u_step + u}, 1, u) == 2,
           "pin_plan held-state count matches CheckpointPool page-rounded splitting");
+    const uint64_t exact_running = 66244660;
+    const auto exact_solo = checkpoint_blocks(exact_running, {exact_running}, 4096 * MiB, 6, 0);
+    const auto exact_topup = checkpoint_topup({exact_running}, exact_solo.keep, exact_running, 4096 * MiB, 6, 1);
+    check(exact_solo.keep == 7 && exact_solo.pinned == 7 * exact_running && exact_topup == 3 * exact_running &&
+              exact_solo.pinned + exact_topup == 662446600, "exact checkpoint planning: seven plus three full running-state blocks");
+
     // a layer split under a binding limit: smaller first-card blocks cannot satisfy larger whole-state top-up
     const CheckpointBlocks split_solo = checkpoint_blocks(60 * MiB, {30 * MiB, 30 * MiB}, 100 * MiB, 1, 0);
     const uint64_t first = 30 * MiB + 4108;

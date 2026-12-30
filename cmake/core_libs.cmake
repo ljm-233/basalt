@@ -328,6 +328,12 @@ if(BUILD_TESTING)
     tests/core/resident_pack_room_test.cpp)
   target_link_libraries(core_header_tests PRIVATE platform)
   basalt_cpu_test(NAME core_header_tests COMMAND core_header_tests)
+  add_executable(checkpoint_pool_exact_test tests/core/checkpoint_pool_exact_test.cpp)
+  target_include_directories(checkpoint_pool_exact_test PRIVATE include)
+  target_link_libraries(checkpoint_pool_exact_test PRIVATE platform)
+  foreach(_mode eager lazy rollback)
+    basalt_cpu_test(NAME checkpoint_pool_exact_${_mode} COMMAND checkpoint_pool_exact_test ${_mode})
+  endforeach()
   # conversation_memory.cpp asks the platform layer for the free RAM, so the probe comes along; it needs the system
   # allocator and the OS memory query, and nothing from the GPU runtime.
   add_executable(conversation_memory_test tests/core/conversation_memory_test.cpp src/core/conversation_memory.cpp)
