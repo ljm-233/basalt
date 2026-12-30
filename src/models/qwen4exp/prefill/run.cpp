@@ -102,6 +102,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 }
 
 bool Prefill::Run::execute() {
+    if (!stage_covers(m.stage_end, pos0, n)) {
+        err = "prefill: absolute prompt range exceeds the borrowed KV stage";
+        return false;
+    }
     // The direct successor's future lives on the Prefill object. Intermediate
     // stages therefore do not drain the complete remaining GPU chain here.
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;

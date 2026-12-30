@@ -173,7 +173,8 @@ struct Prefill::Impl {
     uint8_t* region = nullptr;               // the attention/MoE scratch region (idle while the PLE block runs)
     uint64_t region_bytes = 0;
     PrefillStats* stats = nullptr;
-    // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
+    // Identity layout through stage_end (exclusive), or the whole layer when zero.
+    int64_t stage_end = 0;
     basalt::kernels::KvHostPools stage;
     int32_t* ident_table = nullptr;
     // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
