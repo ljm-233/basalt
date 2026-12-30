@@ -73,6 +73,7 @@ struct Prefill::Run {
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
+    bool resident_grouped_active = false;
 };
 
 struct Prefill::Run::Chunk {

@@ -115,6 +115,121 @@ int test_partition_super_windows() {
     return 0;
 }
 
+int test_resident_grouped_shape_and_budget() {
+    const std::vector<int64_t> full(8, 4096);
+    std::vector<int64_t> tail = full;
+    tail.back() = 4095;
+    CHECK(resident_grouped_chunk_shape(full));
+    CHECK(resident_grouped_chunk_shape(tail));
+    std::vector<int64_t> short_chunks(7, 4096);
+    CHECK(!resident_grouped_chunk_shape(short_chunks));
+    CHECK(resident_grouped_chunk_shape(std::vector<int64_t>(33, 4096)));
+    CHECK(!resident_grouped_chunk_shape(std::vector<int64_t>(34, 4096)));
+    std::vector<int64_t> early_short = full;
+    early_short[0] = 4095;
+    CHECK(!resident_grouped_chunk_shape(early_short));
+    std::vector<int64_t> empty_tail = full;
+    empty_tail.back() = 0;
+    CHECK(!resident_grouped_chunk_shape(empty_tail));
+    CHECK(resident_grouped_host_budget_bytes(16384) == (512ull << 20));
+    CHECK(resident_grouped_host_budget_bytes(4200) == (26ull << 20));
+    CHECK(resident_grouped_host_budget_bytes(4096) == 0);
+    return 0;
+}
+
+int test_resident_layer_groups() {
+    // 8 chunks x 4096 tokens, 2 QSA layers per group -> 5 contiguous 8-layer groups covering layers 0..40.
+    const auto groups = build_layer_groups(0, 40, 4, kResidentGroupedQsaPerGroup);
+    CHECK(groups.size() == 5);
+    int64_t expected_layer = 0;
+    for (size_t i = 0; i < groups.size(); ++i) {
+        CHECK(groups[i].lb == (int64_t) i * 8 && groups[i].le == (int64_t) (i + 1) * 8);
+        CHECK(groups[i].qsa_begin == (int64_t) i * 2 && groups[i].qsa_end == (int64_t) (i + 1) * 2);
+        for (int64_t l = groups[i].lb; l < groups[i].le; ++l) CHECK(l == expected_layer++);
+        if (i > 0) CHECK(groups[i - 1].le == groups[i].lb);
+    }
+    CHECK(expected_layer == 40);
+    // A non-zero sub-range keeps global QSA ordinals and contiguous layer order.
+    const auto sub = build_layer_groups(8, 32, 4, kResidentGroupedQsaPerGroup);
+    CHECK(sub.size() == 3);
+    CHECK(sub.front().lb == 8 && sub.front().qsa_begin == 2 && sub.front().qsa_end == 4);
+    CHECK(sub.back().le == 32 && sub.back().qsa_end == 8);
+    for (size_t i = 1; i < sub.size(); ++i) CHECK(sub[i - 1].le == sub[i].lb);
+    return 0;
+}
+
+int test_resident_plan_and_rb_ownership() {
+    GroupedPlanInput in;
+    in.chunk_lens.assign(8, 4096);
+    in.n_groups = 5;
+    in.n_qsa_groups = 10;
+    in.rb_row_bytes = 10240ull * 2ull;
+    in.kv_block_bytes = 4224ull;
+    in.page_size = 4;
+    in.disk_kv = false;
+    in.host_budget_bytes = resident_grouped_host_budget_bytes(16384);
+    auto p = plan_resident_grouped(in);
+    CHECK(p.use_grouped);
+    CHECK(p.windows.size() == 2);
+    CHECK(super_windows_cover_chunks(p.windows, in.chunk_lens.size()));
+    CHECK(p.windows[0].chunk_begin == 0 && p.windows[0].chunk_end == 6 && p.windows[0].tok_count == 24576);
+    CHECK(p.windows[1].chunk_begin == 6 && p.windows[1].chunk_end == 8 && p.windows[1].tok_begin == 24576);
+    CHECK(p.max_win_chunks == 6 && p.max_win_tokens == 24576);
+    CHECK((uint64_t) p.max_win_tokens * in.rb_row_bytes <= in.host_budget_bytes);
+    CHECK((uint64_t) p.max_win_tokens * in.rb_row_bytes <= (512ull << 20));
+    CHECK(p.est_kv_saved_ms == 0.0 && p.est_rb_ms == 0.0);
+
+    // Short tail and non-zero prompt start preserve exact chunk ownership and offsets.
+    auto tail = in;
+    tail.chunk_lens.back() = 4095;
+    tail.pos0 = 100000;
+    const auto pt = plan_resident_grouped(tail);
+    CHECK(pt.use_grouped && super_windows_cover_chunks(pt.windows, tail.chunk_lens.size()));
+    CHECK(pt.windows.size() == 2 && pt.max_win_chunks == 6 && pt.max_win_tokens == 24576);
+    CHECK(pt.windows.back().tok_begin == 24576 && pt.windows.back().tok_count == 8191);
+
+    // A window plan that would overlap or skip a chunk is rejected as invalid ownership.
+    std::vector<SuperWindow> overlap = {{0, 2, 0, 8192}, {1, 3, 8192, 8192}};
+    CHECK(!super_windows_cover_chunks(overlap, 4));
+
+    // One chunk cannot fit -> no plan; one chunk per window -> no locality gain, fallback.
+    auto tight = in;
+    tight.host_budget_bytes = 40ull << 20;
+    CHECK(!plan_resident_grouped(tight).use_grouped);
+    auto singleton = in;
+    singleton.host_budget_bytes = 100ull << 20;
+    CHECK(!plan_resident_grouped(singleton).use_grouped);
+    // Actual 128K resident layout: 32 full chunks plus short tail; rebalance 8+8+8+8+1 to 8+8+8+7+2.
+    auto long_read = in;
+    long_read.chunk_lens.assign(33, 4096);
+    long_read.chunk_lens.back() = 231;
+    long_read.pos0 = 37;
+    long_read.rb_row_bytes = 8192ull * 2ull;
+    const auto pl = plan_resident_grouped(long_read);
+    CHECK(pl.use_grouped && pl.windows.size() == 5 && pl.max_win_chunks == 8);
+    CHECK(super_windows_cover_chunks(pl.windows, long_read.chunk_lens.size()));
+    CHECK(pl.windows[3].chunk_end - pl.windows[3].chunk_begin == 7);
+    CHECK(pl.windows[4].chunk_end - pl.windows[4].chunk_begin == 2);
+    CHECK(pl.windows[4].tok_count == 4096 + 231 && pl.windows[4].tok_begin == 31 * 4096);
+    for (const auto& w : pl.windows) CHECK((uint64_t) w.tok_count * long_read.rb_row_bytes <= long_read.host_budget_bytes);
+    // A previous two-chunk window may not become a singleton during rebalance.
+    long_read.chunk_lens.assign(9, 4096);
+    long_read.host_budget_bytes = 128ull << 20;
+    CHECK(!plan_resident_grouped(long_read).use_grouped);
+    return 0;
+}
+
+int test_resident_empty_stage_binding() {
+    const int sentinel = 0;
+    CHECK(!resident_grouped_stage_live(true, true));
+    CHECK(resident_grouped_stage_ptr(true, 2, &sentinel) == nullptr);
+    CHECK(resident_grouped_stage_live(false, true));
+    CHECK(resident_grouped_stage_ptr(false, 2, &sentinel) == &sentinel);
+    CHECK(!resident_grouped_stage_live(false, false));
+    CHECK(resident_grouped_stage_ptr(false, 0, &sentinel) == nullptr);
+    return 0;
+}
+
 int test_plan_crossover() {
     GroupedPlanInput base;
     base.n_groups = 10;
@@ -225,6 +340,10 @@ int main() {
     if (test_tap_write_layer() != 0) return 1;
     if (test_host_budget() != 0) return 1;
     if (test_partition_super_windows() != 0) return 1;
+    if (test_resident_grouped_shape_and_budget() != 0) return 1;
+    if (test_resident_layer_groups() != 0) return 1;
+    if (test_resident_plan_and_rb_ownership() != 0) return 1;
+    if (test_resident_empty_stage_binding() != 0) return 1;
     if (test_plan_crossover() != 0) return 1;
     std::printf("prefill_grouped_plan_test: ok\n");
     return 0;
