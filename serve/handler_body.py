@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import re
 import select
 import selectors
@@ -54,10 +55,23 @@ def _checked_max_tokens(req: dict, *keys: str) -> int:
     return picked
 
 
+def _finite_float(text: str) -> float:
+    """JSON's parse_float hook: a number that overflows a float is not a JSON number."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"{text} is not a finite JSON number")
+    return value
+
+
+def _reject_constant(text: str) -> float:
+    """JSON's parse_constant hook: NaN and Infinity are not JSON."""
+    raise ValueError(f"not valid JSON: {text}")
+
+
 def _json_object(body: bytes) -> dict:
     """A request body as a JSON object: the body's own JSON error (a ValueError, its message as it was) or
     "send a JSON object" for JSON that is not an object."""
-    req = json.loads(body)
+    req = json.loads(body, parse_float=_finite_float, parse_constant=_reject_constant)
     if not isinstance(req, dict):
         raise ValueError("send a JSON object")
     return req

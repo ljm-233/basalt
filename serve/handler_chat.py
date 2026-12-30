@@ -72,7 +72,7 @@ class ChatRoutes:
                     self.wfile.write(b": keep-alive\n\n")      # SSE comment
                     self.wfile.flush()
                     continue
-                self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False, allow_nan=False).encode() + b"\n\n")
                 if more is None or not more():
                     self.wfile.flush()
             self.wfile.write(b"data: [DONE]\n\n")
@@ -151,7 +151,7 @@ class ChatRoutes:
 
         def send(e):
             self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                             json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                             json.dumps(e, ensure_ascii=False, allow_nan=False).encode() + b"\n\n")
 
         more = getattr(self.svc.engine, "has_buffered_token", None)
         try:
@@ -313,7 +313,7 @@ class ChatRoutes:
                     continue
                 name, e = item
                 self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                 json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                                 json.dumps(e, ensure_ascii=False, allow_nan=False).encode() + b"\n\n")
                 if more is None or not more():
                     self.wfile.flush()
             self.wfile.flush()
