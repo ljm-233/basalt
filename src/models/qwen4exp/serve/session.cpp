@@ -41,6 +41,7 @@ bool Session::experts_all_resident() const {
 }
 
 Session::Session(Engine& e, int b) : e_(e), b_(b) {
+    solo_dispatch_.enabled = basalt::core::exp_flag("solo_dispatch_profile", 0) == 1.0;
     draws_.init((int) e_.n_vocab, [this](size_t bytes) -> void* {
         return cudaMalloc(&bias_buffer_, bytes) == cudaSuccess ? bias_buffer_ : nullptr;
     });
@@ -54,6 +55,7 @@ Session::~Session() {
 }
 
 void Session::reset() {
+    solo_dispatch_.clear();
     cum_ = basalt::core::DraftCumAdapt(e_.draft_table());
     acc_ = 0.6;
     since_draft_ = 0;
