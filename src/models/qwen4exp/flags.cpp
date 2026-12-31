@@ -112,11 +112,12 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
             if (key == "dmtp_case") diag.exp_case = kv.substr(eq + 1);   // a path, not a number
             else if (key == "disk_group_qsa_cap" || key == "disk_group_io" || key == "checkpoint_pool_lazy" || key == "window_admission" || key == "ple_chunk_dedup" ||
                      key == "ple_direct_decode_parallel" || key == "ple_chunk_receipt" || key == "kv_capacity_forecast" ||
-                     key == "resident_grouped" || key == "disk_reverse_windows" || key == "grouped_fused_stage_reuse") {
+                     key == "resident_grouped" || key == "disk_reverse_windows" || key == "grouped_fused_stage_reuse" ||
+                     key == "packed_prefix_shadow") {
                 model::FlagValue n;
                 if (!model::read_number(key.c_str(), kv.c_str() + eq + 1, model::FlagKind::Int, n, code)) return true;
                 if (n.number < 0 || (key != "disk_group_qsa_cap" && n.number > 1)) {
-                    basalt::log::error("basalt generate", "disk_group_qsa_cap must be nonnegative; disk_group_io, checkpoint_pool_lazy, window_admission, ple_chunk_dedup, ple_direct_decode_parallel, ple_chunk_receipt, kv_capacity_forecast, resident_grouped, disk_reverse_windows and grouped_fused_stage_reuse 0 or 1");
+                    basalt::log::error("basalt generate", "disk_group_qsa_cap must be nonnegative; disk_group_io, checkpoint_pool_lazy, window_admission, ple_chunk_dedup, ple_direct_decode_parallel, ple_chunk_receipt, kv_capacity_forecast, resident_grouped, disk_reverse_windows, grouped_fused_stage_reuse and packed_prefix_shadow 0 or 1");
                     code = 2;
                     return true;
                 }

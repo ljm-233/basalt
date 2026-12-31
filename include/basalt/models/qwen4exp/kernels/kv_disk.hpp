@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <future>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -161,7 +162,7 @@ struct KvDiskCounters {
 /// Shared disk backing store + single async I/O worker for all layers of a single active conversation.
 class KvDiskBacking {
 public:
-    KvDiskBacking() = default;
+    KvDiskBacking();
     ~KvDiskBacking();
 
     KvDiskBacking(const KvDiskBacking&) = delete;
@@ -202,6 +203,9 @@ public:
 
     /// Waits for any in-flight `begin_flush_from_stage` operation to finish. Safe to call when idle.
     bool wait_async_flush(std::string& err);
+    /// Optional request-local packed history, eligible only for fresh grouped NVFP4 prefill.
+    bool begin_packed_prefix(int64_t limit_blocks, bool& enabled, std::string& err);
+    bool end_packed_prefix(std::string& err);
 
     /// Loads committed blocks `[first_block, n_blocks)` from disk/ring into the same blocks of GPU staging `stage` for
     /// prefill.
@@ -381,6 +385,9 @@ private:
 
     KvDiskBytes actual_bytes_{};
     uint64_t registered_ring_bytes_ = 0;
+    struct PackedShadow;
+    std::unique_ptr<PackedShadow> packed_shadow_;
+    void close_packed_prefix(bool restore_padding = true);  // caller has joined async flush
 };
 
 /// Resolves KV block selections with CLOCK residency in VRAM; serves un-flushed recent blocks from the host circular
