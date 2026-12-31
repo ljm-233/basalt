@@ -606,6 +606,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     const bool disk_fp4 = disk_kv && fmt == basalt::kernels::kKvQ4;
     const int64_t cap = disk_fp4 ? (int64_t) core::exp_flag("disk_group_qsa_cap") : 0;
     const bool trace_io = disk_fp4 && core::exp_flag("disk_group_io") == 1;
+    const bool stage_reuse_requested = core::exp_flag("grouped_fused_stage_reuse") == 1;
 
     // Optionally spend spare post-reserve VRAM (never touching expert-cache slots) on temporary per-layer staging pools
     // sized only to this prompt's blocks. Fewer groups mean proportionally less host Rb traffic; when all QSA layers fit
@@ -883,6 +884,18 @@ bool Prefill::Run::execute_grouped(bool& handled) {
             const bool is_last = (gi + 1 == groups.size());
             if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
 
+            // Stack-local to this (super-window, layer-group). It is never carried across a group or window.
+            FusedStageReuse stage_reuse;
+            bool stage_reuse_group = false;
+            if (stage_reuse_requested && streaming_mode && disk_fp4 && q0.kv_fp4 && q0.kv_mode == 1 &&
+                !q0.kv_int8 && !q0.kv_hybrid && !q0.kv_k8v5 && g.n_layers == 40 && g.n_expert == 256 &&
+                pos0 == 0 && m.ring == FusedStageReuse::kRing && m.T == 4096 && !is_single && w_chunks >= 2 &&
+                dynamic_cast<const core::FileExpertSource*>(m.src) != nullptr) {
+                stage_reuse_group = true;
+            }
+            if (stage_reuse_group)
+                stage_reuse.configure(m.src, &basalt::kernels::cpu::expert_layout(), &g, grp.lb, grp.le, m.ring);
+
             const GroupIo before = trace_io ? snapshot() : GroupIo{};
             int hot[3] = {}, sampled[3] = {};
             const int64_t grp_qsa_count = grp.qsa_end - grp.qsa_begin;
@@ -1019,6 +1032,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                 chunk.grouped_qsa_base = grp.qsa_begin;
                 chunk.grouped_qsa_count = grp_qsa_count;
                 chunk.ple_pending = ple_on && is_first;
+                chunk.stage_reuse = stage_reuse_group ? &stage_reuse : nullptr;
 
                 if (!chunk.execute()) return false;
 
@@ -1133,6 +1147,12 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                     if (flow < 0) return false;
                     if (flow > 0) break;
                 }
+            }
+            if (stage_reuse_group) {
+                stage_reuse.invalidate();
+                basalt::log::info("basalt prefill", "grouped_fused_stage_reuse pos=%lld group=%zu active_chunks=%llu hits=%llu upload_saved_B=%llu",
+                    (long long) win_pos0, gi, (unsigned long long) stage_reuse.active_chunks,
+                    (unsigned long long) stage_reuse.hits, (unsigned long long) stage_reuse.upload_bytes_saved);
             }
 
             owner.df_taps_ = orig_df_taps;
