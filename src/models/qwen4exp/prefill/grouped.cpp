@@ -1,4 +1,6 @@
 #include "grouped_plan.hpp"
+#include "resident_text_scope.hpp"
+#include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "run.hpp"
 #include "basalt/adapter/bank.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -572,7 +574,8 @@ bool Prefill::Run::execute_grouped(bool& handled) {
             return skip("multi_gpu");
         if (owner.adapter_ >= 0 || !owner.df_layers_.empty() || owner.df_taps_ != nullptr)
             return skip("adapter_or_drafter");
-        if (owner.embd_rows != nullptr) return skip("vision_or_nontext");
+        if (owner.embd_rows != nullptr || !resident_text_allowed(&owner, basalt::kernels::mrope_table() != nullptr))
+            return skip("vision_or_nontext");
         if (LB != 0 || LE != g.n_layers || g.n_layers != 40)
             return skip("resident_layer_range");
         if (!q0.kv_fp4 || q0.kv_int8 || q0.kv_hybrid || q0.kv_k8v5 || q0.kv_disk != nullptr)
