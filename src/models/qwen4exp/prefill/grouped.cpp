@@ -670,7 +670,17 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     pin.qsa_interval = g.qsa_interval;
     pin.host_budget_bytes = budget;
 
-    GroupedPlan plan = resident_mode ? plan_resident_grouped(pin) : plan_layer_grouped(pin);
+    const bool reverse_requested = disk_fp4 && core::exp_flag("disk_reverse_windows") == 1 &&
+        pos0 == 0 && LB == 0 && LE == g.n_layers && g.n_layers == 40 &&
+        m.tp_sync == nullptr && !m.pp && m.ring_peer == nullptr && m.remote_res == nullptr && m.remote_dev < 0 &&
+        owner.adapter_ < 0 && owner.df_layers_.empty() && owner.df_taps_ == nullptr && owner.embd_rows == nullptr;
+    bool reverse_selected = false;
+    auto choose_plan = [&] {
+        auto result = resident_mode ? plan_resident_grouped(pin) : plan_layer_grouped(pin);
+        reverse_selected = reverse_requested && prefer_reverse_disk_windows(pin, result);
+        return result;
+    };
+    GroupedPlan plan = choose_plan();
     HostBuf host_rb;
     HostBuf host_taps;
     GroupedDrainOnExit drain_on_exit{grouped_drain};
@@ -708,7 +718,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
              "(%lld QSA/group, %.1f MiB host Rb, %.1f MiB temp VRAM stage) "
              "disk_grouped=%d reason=%s chunk=%lld max_win_chunks=%zu avail_mib=%llu "
              "host_budget_mib=%llu plan_budget_mib=%.3f est_kv_saved_ms=%.3f est_rb_ms=%.3f "
-             "host_failures=%d refused=%s stage_budget_mib=%.1f stage_oom=%d rb_overlap=%s",
+             "host_failures=%d refused=%s stage_budget_mib=%.1f stage_oom=%d rb_overlap=%s disk_reverse=%d",
              enabled ? "layer-grouped prefill" : "disk grouping off", (long long) n, chunk_lens.size(),
              plan.windows.size(), groups.size(), (long long) qsa_per_group,
              (double) (host_rb.bytes + host_taps.bytes) / 1048576.0, (double) temp_slab.bytes / 1048576.0,
@@ -716,7 +726,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
              (unsigned long long) avail_mib, (unsigned long long) (initial_budget >> 20),
              (double) pin.host_budget_bytes / 1048576.0,
              plan.windows.empty() ? -1.0 : plan.est_kv_saved_ms, plan.windows.empty() ? -1.0 : plan.est_rb_ms,
-             host_failures, refused, (double) temp_slab.stage_budget / 1048576.0, temp_slab.allocation_failures, overlap);
+             host_failures, refused, (double) temp_slab.stage_budget / 1048576.0, temp_slab.allocation_failures, overlap, (int) (enabled && reverse_selected));
     };
     if (!plan.use_grouped) {
         report(rejection(), "n/a");
@@ -739,7 +749,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                 return true;
             }
             pin.host_budget_bytes = budget;
-            plan = resident_mode ? plan_resident_grouped(pin) : plan_layer_grouped(pin);
+            plan = choose_plan();
             if (!plan.use_grouped || plan.windows.empty()) {
                 report(rejection(), "n/a");
                 return true;
