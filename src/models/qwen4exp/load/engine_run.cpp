@@ -345,6 +345,15 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         ~KvDiskDirGuard() { basalt::core::qsa_set_kv_disk_dir(""); }
     } kv_disk_dir_guard;
     const bool no_spec = cli::normalize_speculation_options(o);
+    const double dm_single_publish = basalt::core::exp_flag("dm_single_publish");
+    if ((dm_single_publish != 0 && dm_single_publish != 1) ||
+        (dm_single_publish == 1 && (!o.serve || !no_spec || o.spec != 1 || !a3b_pack || dense_pack ||
+                                    o.gpus.mode != basalt::program::GpuMode::One || o.gpus.cards.size() != 1 ||
+                                    o.max_running != 1 || o.batch > 1 || !o.adapters.empty() ||
+                                    !o.mtp.empty() || !o.dflash2.empty() || !o.dmtp.empty()))) {
+        basalt::log::error("basalt generate", "dm_single_publish=1 requires one-card, one-slot A3B no-spec serve without adapters");
+        return 2;
+    }
     const bool resident_grouped_exp = basalt::core::exp_flag("resident_grouped") == 1;
     if (resident_grouped_exp &&
         (!o.serve || !no_spec || o.spec != 1 || !a3b_pack || dense_pack || o.kv != "nvfp4" ||

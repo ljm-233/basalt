@@ -34,6 +34,7 @@
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include <algorithm>
+#include <atomic>
 #include <exception>
 #include <string>
 
@@ -525,11 +526,36 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
         ra.peer_f32 = basalt::kernels::cpu::expert_layout().fmt[(size_t) l].gu_act == basalt::kernels::cpu::kNativeActF32;
         PdlScope pr(false);   // after the router's kernel: a plain launch
+        const auto& layout = basalt::kernels::cpu::expert_layout();
+        static const bool single_publish_requested = basalt::core::exp_flag("dm_single_publish") == 1;
+        bool single_publish = false;
+        if (single_publish_requested && pk_ring && !glue_on && n == 1 && !v_.batch_rec_ && !adapted && !v_.prof_on_ &&
+            N == 2048 && NE == 256 && K == 8 && g.ffn_width() == 512 &&
+            v_.tp_sync_ == nullptr && v_.peer_ == nullptr && v_.xpeers_.empty() &&
+            v_.lb_ == 0 && (v_.le_ < 0 || v_.le_ == g.n_layers) &&
+            v_.dm_->pdev < 0 && v_.dm_->xp.empty() && v_.dm_->vram < 0 && v_.tile_type(l) == 0 &&
+            v_.route_prior_ == 0.0f && v_.route_tail_skip_ == 0 && v_.hits_.routing == nullptr &&
+            layout.native && l >= 0 && l < 64 && (size_t) l < layout.fmt.size() && !layout.has_per_expert(l)) {
+            const auto& f = layout.fmt[(size_t) l];
+            single_publish = f.gu_type == 18 && f.up_type == 18 && f.d_type == 20 &&
+                             f.n_embd == 2048 && f.n_ff == 512 &&
+                             f.gu_act != basalt::kernels::cpu::kNativeActF32 &&
+                             ra.mode == 0 && ra.xq != nullptr && ra.ctr != nullptr &&
+                             ra.ring_m != nullptr && ra.host_seq_m != nullptr && ra.peer_seq_m != nullptr;
+        }
         if (glue_on) {   // the ring's work inside post's gate/up launch, released by the read's counts
             glue_ring = ra;
             glue_ring.mode = 2; glue_ring.kinds = true;
             glue_ring.pub_ctr = v_.dm_->pub + 4 * r; glue_ring.pub_target = hc_fused_pub_arrivals();
             ring_fork = false;
+        } else if (single_publish) {
+            // mode 0 publishes both the local plan and the CPU ring; there is no side-stream join.
+            // The shared-expert branch and the original abort-aware CPU wait are unchanged.
+            ring_fork = false;
+            static std::atomic<uint64_t> witnessed{0};
+            const uint64_t bit = uint64_t(1) << l;
+            if ((witnessed.fetch_or(bit, std::memory_order_relaxed) & bit) == 0)
+                basalt::log::info("basalt dm single publish", "layer=%lld mode=0 (recording)", (long long) l);
         } else if (pk_ring) {   // the ring beside, CUDA0's plan and rows here
             cudaEventRecord(v_.ev_ring_, cs);
             cudaStreamWaitEvent(v_.ring_hi_, v_.ev_ring_, 0);
