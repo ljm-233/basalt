@@ -3,6 +3,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "mrope_plan.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -305,9 +306,9 @@ int weights(Context& context) {
         // other slot's rows read (a slot's rotary positions are staged as its range's offset + cell, see
         // Verifier::set_slot_rope_offset)
         const int64_t cells = o.max_context + 64;
-        const int64_t ranges = 1 + std::min<int64_t>(std::max(o.batch, 1), basalt::kernels::kMropeSlots);
-        mrope_host.resize((size_t) (cells * ranges) * 3);
-        for (int64_t c = 0; c < cells * ranges; ++c)
+        const int64_t rows = mrope_table_rows(o.max_context, o.batch);
+        mrope_host.resize((size_t) rows * 3);
+        for (int64_t c = 0; c < rows; ++c)
             mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) (c % cells);
         if (cudaMalloc(&d_mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
             basalt::core::device_copy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=

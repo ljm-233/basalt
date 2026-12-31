@@ -29,6 +29,7 @@
 #include "context.hpp"
 #include "basalt/models/qwen4exp/adapters.hpp"
 #include "elastic_plan.hpp"
+#include "mrope_plan.hpp"
 #include "late_bytes.hpp"
 #include "dense_i8.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
@@ -652,6 +653,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.host.pinned += 2 * k.dflash2_book;
     }
     c.workspace += core::cuda_malloc_bytes((uint64_t) n_vocab * 4);   // the logits
+    // The single-card start allocates the fixed image position table before sizing its expert cache.
+    if (o.vision && n_cards == 1) {
+        const uint64_t bytes = generate::mrope_table_bytes(want, o.batch);
+        c.workspace += core::cuda_malloc_bytes(bytes);
+        p.host.pageable += bytes;
+    }
     // the MTP drafter where the block drafter does not run (run_engine): its K/V on CUDA0 counts toward the KV floor
     const core::ModelGeometry* draft_ptr = k.has_mtp ? &k.draft : nullptr;
     const bool mtp_on = draft_ptr != nullptr && spec >= 2;
