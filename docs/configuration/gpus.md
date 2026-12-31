@@ -87,6 +87,7 @@ The memory section of that answer on a 16 GB card, two of its five `largest_cont
 | `host.ple_mode`, `host.ple` | For a model with an n-gram table: `--ple-io` (`direct` reads rows from the drive, `ram` holds the table in RAM) and the RAM it takes. |
 | `host.pinned`, `host.total`, `host.available` | Other page-locked buffers (the token embedding, codebooks, the checkpoint pool), the sum, and the RAM available before the start. |
 | `largest_context` | For each `--kv` value the model takes: the largest context (in steps of 1024) that starts, and the largest that is `fits`. 0: none. |
+| `requested_expert_launch` | With an explicit positive expert-cache target on a single card: the requested `slots`, estimated largest **launch cap** `max_context` retaining them at full use for the requested KV format, and search `step` (1024 tokens). 0: none in the search. This varies the configured launch cap, not the currently used history under a fixed cap. It shares the plan's current memory snapshot and assumptions and does not change the launch flags or guarantee runtime capacity. |
 
 A model whose start sizes its memory as it allocates, without a dry run, answers `"memory": null` with `"memory_reason"` beside it.
 The dry run covers:
