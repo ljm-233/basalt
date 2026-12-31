@@ -359,6 +359,9 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
     if (!validate_segments(segments, error)) return false;
     size_t total = 0, loose = 0;
     bool overflow = false;
+    // Classify each host segment once, before reserving space or submitting copies.
+    std::vector<bool> pinned;
+    pinned.reserve(segments.size());
     for (const SaveSegment& s : segments) {
         const size_t n = s.bytes();
         if (n > std::numeric_limits<size_t>::max() - total) {
@@ -366,7 +369,8 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
             break;
         }
         total += n;
-        if (n && !host_range_pinned(s.host)) loose += n;
+        pinned.push_back(n && host_range_pinned(s.host));
+        if (n && !pinned.back()) loose += n;
     }
     // host bytes the driver would stage itself make the copy wait for the host: more than the bounce buffer holds, and
     // the save is made at once instead
@@ -398,10 +402,17 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
     }
     // one host copy per segment; a segment on ordinary memory goes through the bounce buffer and is copied on at finish()
     size_t from = 0, bounced = 0;
-    for (const SaveSegment& s : segments) {
+    for (size_t i = 0; i < segments.size(); ++i) {
+        const SaveSegment& s = segments[i];
         const size_t n = s.bytes();
         if (n == 0) continue;
-        const bool direct = host_range_pinned(s.host);
+        const bool direct = pinned[i];
+        if (!direct && (bounced > kBounceBytes || n > kBounceBytes - bounced)) {
+            drain_or_stop(device_, stream, true, stream_);
+            tail_.clear();
+            error = "checkpoint transfer: bounce buffer capacity exceeded";
+            return false;
+        }
         uint8_t* to = direct ? s.host : bounce_ + bounced;
         if (!direct) {
             tail_.push_back({s.host, bounce_ + bounced, n});
