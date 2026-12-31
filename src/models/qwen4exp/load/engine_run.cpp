@@ -350,11 +350,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         (!o.serve || !no_spec || o.spec != 1 || !a3b_pack || dense_pack || o.kv != "nvfp4" ||
          o.kv_resident != 0 || !o.kv_disk.empty() ||
          o.gpus.mode != basalt::program::GpuMode::One || o.gpus.cards.size() != 1 ||
-         o.max_running != 1 || o.batch > 1 || o.vision || o.vision_in_engine || !o.adapters.empty() ||
+         o.max_running != 1 || o.batch > 1 || !o.adapters.empty() ||
          !o.mtp.empty() || !o.dflash2.empty() || !o.dmtp.empty() ||
          !o.prefill_given || o.prefill_auto || o.prefill_chunk != 4096)) {
         basalt::log::error("basalt generate", "resident_grouped requires single-card, single-slot resident NVFP4 no-spec text serve "
-                           "with no drafters/vision/adapters and fixed --prefill 4096");
+                           "with no drafters/adapters and fixed --prefill 4096");
         return 2;
     }
     const bool disk_reverse_exp = basalt::core::exp_flag("disk_reverse_windows") == 1;
