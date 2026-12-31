@@ -6,6 +6,7 @@
 #include "admission.hpp"
 #include "engine.hpp"
 #include "regrow_refill.hpp"
+#include "kv_prefill_headroom.hpp"
 
 #include <optional>
 #include <thread>
@@ -615,6 +616,21 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
     // a grow fits the room when its new device memory does; one the floor's free pages cover takes none
     const auto in_room = [&](int64_t a) { return a <= room || (a == 0 && pool_floor_free(sd.idx) > 0); };
     if (!shrink && !in_room(add)) { e.clear(); return false; }
+    // The prompt needs its exact minimum now; optional extra capacity should not evict experts on a single card.
+    // Large prefill grows only: decode-scale requests retain their existing amortized growth policy.
+    if (shrink && basalt::core::exp_flag("kv_prefill_headroom_trim") == 1 && sd.idx == 0 && had >= 0 &&
+        o.gpus.mode == basalt::program::GpuMode::One && o.gpus.cards.size() == 1 &&
+        !multi_gpu && !tp.active && !peer.valid() && xpeers.empty() && stages.empty() && pstages.empty() &&
+        o.batch <= 1 && !s.kv_disk && xc.segmented()) {
+        const auto target = prefill_headroom_target(had, min_cells, cells, [&](int64_t c) { return in_room(fresh(c)); });
+        if (target != cells) {
+            basalt::log::info("basalt serve", "KV prefill headroom: had=%lld min=%lld request=%lld chosen=%lld room_bytes=%lld",
+                (long long) had, (long long) min_cells, (long long) cells, (long long) target, (long long) room);
+            cells = target;
+            add = fresh(cells);
+        }
+    }
+
     // Slots running together prefer to keep every expert resident: one expert out of VRAM puts the
     // zero-doorbell windows back on host-planned rows. A grow past the free room first takes the
     // most cells that fit without evicting; if even `min_cells` does not fit beside other slots'
