@@ -53,7 +53,14 @@ bool Prefill::Run::Chunk::record_used(int sl, cudaStream_t stream) {
 
 bool Prefill::Run::Chunk::stage(int sl, const StreamEntry& en, size_t bytes, bool skip, std::string& error) {
     const auto copy_checked = [&](cudaError_t status, const char* operation) {
-        if (status != cudaSuccess && m.stager) m.stager->note_copy_error(m.copy, status);
+        if (status != cudaSuccess && m.stager) {
+            m.stager->note_copy_error(m.copy, status);
+            // A retained slot has a device event dependency even without armed host DMA.
+            if (en.reuse) {
+                m.stager->latch_error(status);
+                if (stage_reuse) stage_reuse->invalidate();
+            }
+        }
         return checked(status, operation, error);
     };
     if (m.stage_live[sl] &&
