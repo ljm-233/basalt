@@ -138,6 +138,15 @@ int test_resident_grouped_shape_and_budget() {
     CHECK(resident_grouped_host_budget_bytes(16384) == (512ull << 20));
     CHECK(resident_grouped_host_budget_bytes(4200) == (26ull << 20));
     CHECK(resident_grouped_host_budget_bytes(4096) == 0);
+    constexpr uint64_t row = 16384, budget = 512ull << 20;
+    CHECK(prefer_resident_fixed_chunk(34002, 3840, 4096, 0, row, budget));
+    CHECK(!prefer_resident_fixed_chunk(34002, 3840, 3840, 0, row, budget));
+    CHECK(!prefer_resident_fixed_chunk(34002, 4096, 4096, 0, row, budget));
+    CHECK(!prefer_resident_fixed_chunk(34002, 3840, 4096, 256, row, budget));
+    CHECK(!prefer_resident_fixed_chunk(34002, 3840, 4096, 0, row, 64ull << 20));
+    CHECK(!prefer_resident_fixed_chunk(28672, 3840, 4096, 0, row, budget));
+    CHECK(!prefer_resident_fixed_chunk(266241, 3840, 4096, 0, row, budget));
+    CHECK(!prefer_resident_fixed_chunk(34002, 3840, 4096, 0, 0, budget));
     return 0;
 }
 
