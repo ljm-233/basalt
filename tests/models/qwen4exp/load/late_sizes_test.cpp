@@ -11,6 +11,8 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "models/qwen4exp/load/elastic_plan.hpp"
+#include "models/qwen4exp/load/mrope_plan.hpp"
+#include "basalt/core/alloc_granule.hpp"
 #include "models/qwen4exp/load/late_bytes.hpp"
 #include "models/qwen4exp/load/split.hpp"
 #include "models/qwen4exp/load/tensor_budget.hpp"
@@ -291,6 +293,21 @@ int main() {
               core::MtpDrafter::host_bytes(g, 262144, 8, 8192, 0) > 0,
           "NVFP4 draft K/V allocates a smaller GPU ring without target streaming");
     core::qsa_set_kv_fp4(false);
+
+    // The positioning table has one identity range, at least one image range, and a cap on image slots.
+    {
+        check(generate::mrope_table_rows(512000, 0) == 1024128 &&
+                  generate::mrope_table_rows(512000, 1) == 1024128,
+              "vision position table includes the identity and one image range");
+        check(generate::mrope_table_bytes(512000, 1) == 12289536 &&
+                  core::cuda_malloc_bytes(generate::mrope_table_bytes(512000, 1)) == 12582912,
+              "vision position table host bytes and rounded GPU bytes");
+        check(generate::mrope_table_rows(512000, 8) == 4608576 &&
+                  generate::mrope_table_rows(512000, 16) == 4608576,
+              "vision position table caps image ranges at eight slots");
+        check(generate::mrope_table_bytes(262144, 1) == 6292992,
+              "vision position table scales with configured cap, not the history length");
+    }
 
     // Elastic MTP drafter accounting (elastic_plan.hpp): startup maps only main_store when batch > 0 (slot stores
     // stay 0 until admission), while full-context and unbacked sizing include both main_store and slot stores.
