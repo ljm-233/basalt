@@ -515,6 +515,15 @@ basalt_embed_manifest(qwen4_cpu_dispatch_test)
 basalt_cpu_test(NAME qwen4_cpu_dispatch_test COMMAND qwen4_cpu_dispatch_test)
 set_tests_properties(qwen4_cpu_dispatch_test PROPERTIES TIMEOUT 60)
 
+# Actual header-only phase-shadow receipts, disabled gate and bounded landed rows (CPU only).
+add_executable(qwen4_phase_shadow_trace_test tests/program/qwen4_phase_shadow_trace_test.cpp)
+target_include_directories(qwen4_phase_shadow_trace_test PRIVATE include)
+target_link_libraries(qwen4_phase_shadow_trace_test PRIVATE warnings)
+basalt_embed_manifest(qwen4_phase_shadow_trace_test)
+basalt_cpu_test(NAME qwen4_phase_shadow_trace_off COMMAND qwen4_phase_shadow_trace_test)
+basalt_cpu_test(NAME qwen4_phase_shadow_trace_test COMMAND qwen4_phase_shadow_trace_test "${CMAKE_CURRENT_BINARY_DIR}/qwen4-phase-shadow-test.log")
+set_tests_properties(qwen4_phase_shadow_trace_off qwen4_phase_shadow_trace_test PROPERTIES TIMEOUT 15)
+
 # a sent pick's log probability and the row's likeliest tokens (CPU only)
 add_executable(logprobs_test tests/program/logprobs_test.cpp)
 target_include_directories(logprobs_test PRIVATE src/program/serve include)
