@@ -24,6 +24,7 @@
 #include <deque>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -687,6 +688,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     HostBuf host_rb;
     HostBuf host_taps;
     FusedWaitProfile fused_wait;
+    std::optional<FusedWaitGpuProfile> fused_gpu;
     GroupedDrainOnExit drain_on_exit{grouped_drain};
     const uint64_t initial_budget = budget;
     int host_failures = 0;
@@ -840,6 +842,18 @@ bool Prefill::Run::execute_grouped(bool& handled) {
             fused_wait.enabled = !fused_wait.plan.empty();
         } catch (...) {
             fused_wait.enabled = false;
+        }
+    }
+    if (fused_wait.enabled && core::exp_flag("fused_wait_gpu_samples") == 1) {
+        size_t eligible = 0;
+        for (const auto& k : fused_wait.plan) if (!k.singleton) ++eligible;
+        if (eligible) {
+            fused_gpu.emplace();
+            const auto r = fused_gpu->init(eligible);
+            if (r != cudaSuccess) {
+                err = std::string("prefill: fused timing events: ") + cudaGetErrorString(r);
+                return false;
+            }
         }
     }
     if (resident_mode) {
@@ -1055,7 +1069,10 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                 chunk.grouped = !is_single;
                 if (fused_wait.enabled) {
                     fused_wait.begin_chunk({chunk.p0, chunk.T, chunk.c_lb, chunk.c_le}, chunk.stream_all, chunk.grouped);
-                    if (chunk.stream_all && fused_wait.valid) chunk.fused_wait = &fused_wait;
+                    if (chunk.stream_all && fused_wait.valid) {
+                        chunk.fused_wait = &fused_wait;
+                        if (fused_gpu) chunk.fused_wait_gpu = &*fused_gpu;
+                    }
                 }
                 chunk.grouped_first = is_first;
                 chunk.grouped_last = is_last;
@@ -1253,6 +1270,16 @@ bool Prefill::Run::execute_grouped(bool& handled) {
         try {
             const std::string line = fused_wait.format();
             if (!line.empty()) basalt::log::info("basalt prefill", "%s", line.c_str());
+            if (fused_gpu) {
+                if (fused_wait.valid) (void)fused_gpu->collect(fused_wait.split_candidate.calls);
+                const auto summary = fused_gpu->summary();
+                basalt::log::info("basalt prefill", "%s", summary.c_str());
+                if (fused_gpu->valid && fused_gpu->collected)
+                    for (size_t i=0; i<fused_gpu->selected; ++i) {
+                        const auto detail = fused_gpu->sample(i);
+                        basalt::log::info("basalt prefill", "%s", detail.c_str());
+                    }
+            }
         } catch (...) {
             // Diagnostic formatting must not change the prefill result.
         }

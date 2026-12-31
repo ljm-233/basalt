@@ -5,6 +5,7 @@
 #include "stream_copy.hpp"
 #include "fused_stage_reuse.hpp"
 #include "fused_wait_profile.hpp"
+#include "fused_wait_gpu.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
@@ -177,6 +178,7 @@ struct Prefill::Run::Chunk {
     bool grouped_stage_live = false;
     bool grouped_rb_preloaded = false;
     FusedWaitProfile* fused_wait = nullptr;  ///< opt-in grouped fused-native host wait telemetry
+    FusedWaitGpuProfile* fused_wait_gpu = nullptr; // optional sparse device-side timings
     FusedStageReuse* stage_reuse = nullptr;  ///< group-local only; null keeps the original ring order
     bool stage_reuse_active = false;
     bool stage_reuse_candidate = false;
