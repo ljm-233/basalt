@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace basalt::prefill::detail {
@@ -291,6 +292,67 @@ inline GroupedPlan plan_layer_grouped(const GroupedPlanInput& in) {
         plan.use_grouped = plan.est_kv_saved_ms > plan.est_rb_ms;
     }
     return plan;
+}
+
+// Fresh, uniform disk prompts only: fill the largest windows towards the end, without growing the allocation.
+// A singleton follows a different execution path, so neither plan may contain one.
+inline bool prefer_reverse_disk_windows(const GroupedPlanInput& in, GroupedPlan& plan) {
+    constexpr int64_t kChunk = 4096;
+    if (!in.disk_kv || !plan.use_grouped || in.pos0 != 0 || in.n_groups <= 1 ||
+        in.tap_bytes_per_chunk != 0 || in.rb_row_bytes == 0 || in.n_qsa_groups <= 0 ||
+        in.kv_block_bytes == 0 || in.chunk_lens.size() < 8 || plan.windows.size() <= 1 ||
+        in.page_size <= 0 || kChunk % in.page_size != 0 ||
+        in.chunk_lens.back() <= 0 || in.chunk_lens.back() > kChunk ||
+        !std::all_of(in.chunk_lens.begin(), in.chunk_lens.end() - 1, [](int64_t n) { return n == kChunk; }))
+        return false;
+    for (const auto& w : plan.windows)
+        if (w.chunk_end - w.chunk_begin < 2) return false;
+
+    const std::vector<int64_t> reversed(in.chunk_lens.rbegin(), in.chunk_lens.rend());
+    if (plan.max_win_tokens <= 0 || (uint64_t) plan.max_win_tokens > in.host_budget_bytes / in.rb_row_bytes)
+        return false;
+    // Do not let the short tail buy a wider window than the already-accepted forward allocation.
+    const uint64_t original_bytes = (uint64_t) plan.max_win_tokens * in.rb_row_bytes;
+    auto windows = partition_super_windows(reversed, in.rb_row_bytes, 0, original_bytes);
+    if (windows.size() != plan.windows.size()) return false;
+    const size_t count = in.chunk_lens.size();
+    const int64_t total = plan.windows.back().tok_begin + plan.windows.back().tok_count;
+    std::reverse(windows.begin(), windows.end());
+    for (auto& w : windows) {
+        w = {count - w.chunk_end, count - w.chunk_begin, total - w.tok_begin - w.tok_count, w.tok_count};
+    }
+    if (windows.front().chunk_end == 1) {
+        auto& first = windows[0];
+        auto& next = windows[1];
+        if (next.chunk_end - next.chunk_begin < 3) return false;
+        const int64_t moved = in.chunk_lens[first.chunk_end];
+        ++first.chunk_end;
+        ++next.chunk_begin;
+        first.tok_count += moved;
+        next.tok_begin += moved;
+        next.tok_count -= moved;
+    }
+    if (!super_windows_cover_chunks(windows, count)) return false;
+    int64_t max_tokens = 0, old_history = 0, new_history = 0;
+    size_t max_chunks = 0;
+    for (size_t i = 0; i < windows.size(); ++i) {
+        const auto& w = windows[i];
+        if (w.chunk_end - w.chunk_begin < 2 || w.tok_count > plan.max_win_tokens ||
+            (uint64_t) w.tok_count > in.host_budget_bytes / in.rb_row_bytes)
+            return false;
+        max_tokens = std::max(max_tokens, w.tok_count);
+        max_chunks = std::max(max_chunks, w.chunk_end - w.chunk_begin);
+        old_history += plan.windows[i].tok_begin;
+        new_history += w.tok_begin;
+    }
+    if (new_history >= old_history) return false;
+    plan.windows = std::move(windows);
+    plan.max_win_tokens = max_tokens;
+    plan.max_win_chunks = max_chunks;
+    // Same group count and no taps: Rb traffic is unchanged, and skipped history reload grows by this amount.
+    plan.est_kv_saved_ms += (double) (old_history - new_history) * (double) in.n_qsa_groups *
+                            ((double) in.kv_block_bytes / (double) in.page_size) / 3.5e6;
+    return true;
 }
 
 }  // namespace basalt::prefill::detail

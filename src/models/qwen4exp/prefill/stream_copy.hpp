@@ -20,6 +20,9 @@ struct StreamEntry {
     const uint8_t* blob;
     int job;
     const uint8_t* pdev;
+    /// The exact expert is already in its ring slot from a confirmed prior chunk of this group.
+    /// stage() still checks the slot-release event and records its copied event; no host job is made.
+    bool reuse = false;
 };
 
 // The issuer publishes each entry after its final slot access, including skipped copies.

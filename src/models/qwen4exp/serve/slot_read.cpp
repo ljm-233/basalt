@@ -5,6 +5,7 @@
 #include "session.hpp"
 #include "slot_read.hpp"
 #include "medium_read.hpp"
+#include "../prefill/resident_text_scope.hpp"
 #include "../prefill/mmq_wait_diag.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
@@ -395,6 +396,10 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
         if (!ready_profile_on()) p.reason |= md::no_profile;
         bind.emplace(&p);
     }
+    const bool text_only = !mrope_host.empty() && basalt::prefill::detail::resident_vision_text(
+        self && self->read_from_ != INT64_MAX, self && self->read_pictures_, has_mixed_images,
+        !vis_slot[(size_t) b].imgs.empty(), own_table, sp.embd_rows != nullptr);
+    const basalt::prefill::detail::ResidentTextScope resident_text(&sp, text_only);
     const bool ok = slot_read_with_mrope(window, own_table, [&](bool select) {
         if (select) vis_select(b); else vis_unselect();
     }, read_window, read_prompt);

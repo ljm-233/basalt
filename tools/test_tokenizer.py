@@ -134,6 +134,31 @@ class PieceMemo(unittest.TestCase):
         memo.encode("short")
         self.assertTrue(memo._piece_ids)
 
+    def test_long_ascii_space_length_memo(self):
+        byte = T.bytes_to_unicode()
+        tokens = [byte[i] for i in range(256)]
+        merges, piece = [], byte[32]
+        for _ in range(7):
+            merges.append(piece + " " + piece)
+            piece *= 2
+            tokens.append(piece)
+        types = [1] * len(tokens)
+        memo, plain = make(tokens, merges, types, cap=3), make(tokens, merges, types, cap=0)
+        memo.SPACE_CACHE_MAX = 2
+        for text in ("x", " " * 129, " " * 256, " " * 257, " " * 4097, "\t" * 256, "\u3000" * 256):
+            self.assertEqual(memo.encode(text), plain.encode(text))
+        self.assertEqual(set(memo._space_ids), {129, 256})
+        self.assertEqual(len(memo._piece_ids) + len(memo._space_ids), 3)
+        self.assertEqual(plain._piece_ids, {})
+        self.assertNotIn("_space_ids", plain.__dict__)
+        out = memo.encode(" " * 129)
+        out.append(-1)
+        self.assertEqual(memo.encode(" " * 129), plain.encode(" " * 129))
+        self.assertIsInstance(memo._space_ids[129], tuple)
+        no_merges = make(tokens[:256], [], types[:256])
+        self.assertEqual(len(no_merges.encode(" " * 129)), 129)
+        self.assertEqual(no_merges._space_ids, {})
+
     def test_cached_lists_not_aliased(self):
         memo = make(*self.data)
         a = memo.encode("hello world")

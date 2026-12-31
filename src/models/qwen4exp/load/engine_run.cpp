@@ -350,21 +350,49 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         (!o.serve || !no_spec || o.spec != 1 || !a3b_pack || dense_pack || o.kv != "nvfp4" ||
          o.kv_resident != 0 || !o.kv_disk.empty() ||
          o.gpus.mode != basalt::program::GpuMode::One || o.gpus.cards.size() != 1 ||
-         o.max_running != 1 || o.batch > 1 || o.vision || o.vision_in_engine || !o.adapters.empty() ||
+         o.max_running != 1 || o.batch > 1 || !o.adapters.empty() ||
          !o.mtp.empty() || !o.dflash2.empty() || !o.dmtp.empty() ||
          !o.prefill_given || o.prefill_auto || o.prefill_chunk != 4096)) {
         basalt::log::error("basalt generate", "resident_grouped requires single-card, single-slot resident NVFP4 no-spec text serve "
-                           "with no drafters/vision/adapters and fixed --prefill 4096");
+                           "with no drafters/adapters and fixed --prefill 4096");
         return 2;
     }
-    const bool disk_group_exp = basalt::core::exp_flag("disk_group_qsa_cap") > 0 ||
-                                basalt::core::exp_flag("disk_group_io") == 1;
+    const bool disk_reverse_exp = basalt::core::exp_flag("disk_reverse_windows") == 1;
+    const bool packed_prefix_exp = basalt::core::exp_flag("packed_prefix_shadow") == 1;
+    const bool disk_group_exp = packed_prefix_exp || basalt::core::exp_flag("disk_group_qsa_cap") > 0 ||
+                                basalt::core::exp_flag("disk_group_io") == 1 || disk_reverse_exp;
     if (disk_group_exp && (!o.serve || !a3b_pack || dense_pack || o.kv != "nvfp4" || o.kv_disk.empty() ||
                            o.kv_resident <= 0 || o.kv_resident >= o.max_context ||
                            o.gpus.mode != basalt::program::GpuMode::One || o.gpus.cards.size() != 1 ||
                            o.max_running != 1 || o.batch > 1)) {
         basalt::log::error("basalt generate", "disk group experiments require single-card, single-conversation "
                            "A3B NVFP4 disk serve with a streamed context");
+        return 2;
+    }
+    if (disk_reverse_exp && (!no_spec || o.spec != 1 || o.vision || o.vision_in_engine || !o.adapters.empty() ||
+                             !o.mtp.empty() || !o.dflash2.empty() || !o.dmtp.empty() ||
+                             !o.prefill_given || o.prefill_auto || o.prefill_chunk != 4096)) {
+        basalt::log::error("basalt generate", "disk_reverse_windows requires no-spec text serve "
+                           "with no drafters/vision/adapters and fixed --prefill 4096");
+        return 2;
+    }
+    if (packed_prefix_exp && (!no_spec || o.spec != 1 || !o.adapters.empty() ||
+                              !o.mtp.empty() || !o.dflash2.empty() || !o.dmtp.empty() ||
+                              !o.prefill_given || o.prefill_auto || o.prefill_chunk != 4096)) {
+        basalt::log::error("basalt generate", "packed_prefix_shadow requires no-spec NVFP4 disk serve "
+                           "with no adapters/drafters and fixed --prefill 4096");
+        return 2;
+    }
+    const bool stage_reuse_exp = basalt::core::exp_flag("grouped_fused_stage_reuse") == 1;
+    if (stage_reuse_exp &&
+        (!o.serve || !no_spec || o.spec != 1 || !a3b_pack || dense_pack || o.kv != "nvfp4" || o.kv_disk.empty() ||
+         o.kv_resident <= 0 || o.kv_resident >= o.max_context ||
+         o.gpus.mode != basalt::program::GpuMode::One || o.gpus.cards.size() != 1 ||
+         o.max_running != 1 || o.batch > 1 || o.vision || o.vision_in_engine || !o.adapters.empty() ||
+         !o.mtp.empty() || !o.dflash2.empty() || !o.dmtp.empty() ||
+         !o.prefill_given || o.prefill_auto || o.prefill_chunk != 4096)) {
+        basalt::log::error("basalt generate", "grouped_fused_stage_reuse requires a fresh single-card, single-slot "
+                           "A3B NVFP4 disk serve, no speculation/drafters/vision/adapters, and fixed --prefill 4096");
         return 2;
     }
     const double checkpoint_lazy = basalt::core::exp_flag("checkpoint_pool_lazy");

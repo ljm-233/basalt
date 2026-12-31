@@ -1,4 +1,6 @@
 #include "grouped_plan.hpp"
+#include "resident_text_scope.hpp"
+#include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "run.hpp"
 #include "basalt/adapter/bank.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -135,6 +137,27 @@ struct GroupedDrain {
 struct GroupedDrainOnExit {
     GroupedDrain& drain;
     ~GroupedDrainOnExit() { drain.confirm(); }
+};
+
+struct PackedPrefixScope {
+    basalt::kernels::KvDiskBacking* disk = nullptr;
+    bool finish(std::string& err) {
+        if (!disk) return true;
+        auto* d = disk;
+        disk = nullptr;
+        return d->end_packed_prefix(err);
+    }
+    ~PackedPrefixScope() {
+        if (!disk) return;
+        std::string err;
+        try {
+            if (finish(err)) return;
+        } catch (...) {
+            err = "exception while closing drained mirror";
+        }
+        basalt::log::error("basalt prefill", "packed prefix drain: %s", err.c_str());
+        core::end_engine(1);
+    }
 };
 
 // Temporary device slab carved into `(S - 1)` extra per-layer KV staging pools for the duration of one prompt read.
@@ -572,7 +595,8 @@ bool Prefill::Run::execute_grouped(bool& handled) {
             return skip("multi_gpu");
         if (owner.adapter_ >= 0 || !owner.df_layers_.empty() || owner.df_taps_ != nullptr)
             return skip("adapter_or_drafter");
-        if (owner.embd_rows != nullptr) return skip("vision_or_nontext");
+        if (owner.embd_rows != nullptr || !resident_text_allowed(&owner, basalt::kernels::mrope_table() != nullptr))
+            return skip("vision_or_nontext");
         if (LB != 0 || LE != g.n_layers || g.n_layers != 40)
             return skip("resident_layer_range");
         if (!q0.kv_fp4 || q0.kv_int8 || q0.kv_hybrid || q0.kv_k8v5 || q0.kv_disk != nullptr)
@@ -606,6 +630,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     const bool disk_fp4 = disk_kv && fmt == basalt::kernels::kKvQ4;
     const int64_t cap = disk_fp4 ? (int64_t) core::exp_flag("disk_group_qsa_cap") : 0;
     const bool trace_io = disk_fp4 && core::exp_flag("disk_group_io") == 1;
+    const bool stage_reuse_requested = core::exp_flag("grouped_fused_stage_reuse") == 1;
 
     // Optionally spend spare post-reserve VRAM (never touching expert-cache slots) on temporary per-layer staging pools
     // sized only to this prompt's blocks. Fewer groups mean proportionally less host Rb traffic; when all QSA layers fit
@@ -669,9 +694,20 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     pin.qsa_interval = g.qsa_interval;
     pin.host_budget_bytes = budget;
 
-    GroupedPlan plan = resident_mode ? plan_resident_grouped(pin) : plan_layer_grouped(pin);
+    const bool reverse_requested = disk_fp4 && core::exp_flag("disk_reverse_windows") == 1 &&
+        pos0 == 0 && LB == 0 && LE == g.n_layers && g.n_layers == 40 &&
+        m.tp_sync == nullptr && !m.pp && m.ring_peer == nullptr && m.remote_res == nullptr && m.remote_dev < 0 &&
+        owner.adapter_ < 0 && owner.df_layers_.empty() && owner.df_taps_ == nullptr && owner.embd_rows == nullptr;
+    bool reverse_selected = false;
+    auto choose_plan = [&] {
+        auto result = resident_mode ? plan_resident_grouped(pin) : plan_layer_grouped(pin);
+        reverse_selected = reverse_requested && prefer_reverse_disk_windows(pin, result);
+        return result;
+    };
+    GroupedPlan plan = choose_plan();
     HostBuf host_rb;
     HostBuf host_taps;
+    PackedPrefixScope packed_scope; // destroyed only after grouped issuers and GroupedDrain have drained
     GroupedDrainOnExit drain_on_exit{grouped_drain};
     const uint64_t initial_budget = budget;
     int host_failures = 0;
@@ -707,7 +743,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
              "(%lld QSA/group, %.1f MiB host Rb, %.1f MiB temp VRAM stage) "
              "disk_grouped=%d reason=%s chunk=%lld max_win_chunks=%zu avail_mib=%llu "
              "host_budget_mib=%llu plan_budget_mib=%.3f est_kv_saved_ms=%.3f est_rb_ms=%.3f "
-             "host_failures=%d refused=%s stage_budget_mib=%.1f stage_oom=%d rb_overlap=%s",
+             "host_failures=%d refused=%s stage_budget_mib=%.1f stage_oom=%d rb_overlap=%s disk_reverse=%d",
              enabled ? "layer-grouped prefill" : "disk grouping off", (long long) n, chunk_lens.size(),
              plan.windows.size(), groups.size(), (long long) qsa_per_group,
              (double) (host_rb.bytes + host_taps.bytes) / 1048576.0, (double) temp_slab.bytes / 1048576.0,
@@ -715,7 +751,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
              (unsigned long long) avail_mib, (unsigned long long) (initial_budget >> 20),
              (double) pin.host_budget_bytes / 1048576.0,
              plan.windows.empty() ? -1.0 : plan.est_kv_saved_ms, plan.windows.empty() ? -1.0 : plan.est_rb_ms,
-             host_failures, refused, (double) temp_slab.stage_budget / 1048576.0, temp_slab.allocation_failures, overlap);
+             host_failures, refused, (double) temp_slab.stage_budget / 1048576.0, temp_slab.allocation_failures, overlap, (int) (enabled && reverse_selected));
     };
     if (!plan.use_grouped) {
         report(rejection(), "n/a");
@@ -738,7 +774,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                 return true;
             }
             pin.host_budget_bytes = budget;
-            plan = resident_mode ? plan_resident_grouped(pin) : plan_layer_grouped(pin);
+            plan = choose_plan();
             if (!plan.use_grouped || plan.windows.empty()) {
                 report(rejection(), "n/a");
                 return true;
@@ -830,6 +866,31 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                 file ? file->file_reads() : 0, file ? file->ram_reads() : 0};
     };
 
+    if (core::exp_flag("packed_prefix_shadow") == 1 && disk_fp4 && pos0 == 0 && LB == 0 &&
+        LE == g.n_layers && g.n_layers == 40 && total_qsa == 10 && s.page_size == 4 &&
+        m.T == 4096 && !m.pp && !m.tp_sync && m.ring_peer == nullptr && m.remote_res == nullptr &&
+        m.remote_dev < 0 && owner.adapter_ < 0 && owner.df_layers_.empty() && !owner.df_taps_ &&
+        !owner.embd_rows && ss.kv_disk && groups.size() > 1 && plan.windows.size() >= 4 &&
+        std::all_of(plan.windows.begin(), plan.windows.end(), [](const SuperWindow& w) {
+            return w.chunk_end - w.chunk_begin >= 2 && w.tok_begin % 64 == 0;
+        })) {
+        bool compatible = true;
+        for (int64_t ord = 0; ord < total_qsa; ++ord) {
+            const auto& st = ss.qsa_states[ord];
+            compatible &= st.kv_disk == ss.kv_disk && st.kv_mode == 1 && st.kv_fp4 &&
+                          !st.kv_int8 && !st.kv_hybrid && !st.kv_k8v5;
+        }
+        if (compatible) {
+            const int64_t limit = plan.windows[plan.windows.size() - 2].tok_begin / s.page_size;
+            bool enabled = false;
+            if (!ss.kv_disk->begin_packed_prefix(limit, enabled, err)) return false;
+            if (enabled) {
+                packed_scope.disk = ss.kv_disk;
+                grouped_drain.finishing_guard = true;
+            }
+        }
+    }
+
     for (const SuperWindow& win : plan.windows) {
         const size_t w_chunks = win.chunk_end - win.chunk_begin;
         const int64_t win_pos0 = pos0 + win.tok_begin;
@@ -872,6 +933,18 @@ bool Prefill::Run::execute_grouped(bool& handled) {
             const bool is_first = (gi == 0);
             const bool is_last = (gi + 1 == groups.size());
             if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
+
+            // Stack-local to this (super-window, layer-group). It is never carried across a group or window.
+            FusedStageReuse stage_reuse;
+            bool stage_reuse_group = false;
+            if (stage_reuse_requested && streaming_mode && disk_fp4 && q0.kv_fp4 && q0.kv_mode == 1 &&
+                !q0.kv_int8 && !q0.kv_hybrid && !q0.kv_k8v5 && g.n_layers == 40 && g.n_expert == 256 &&
+                pos0 == 0 && m.ring == FusedStageReuse::kRing && m.T == 4096 && !is_single && w_chunks >= 2 &&
+                dynamic_cast<const core::FileExpertSource*>(m.src) != nullptr) {
+                stage_reuse_group = true;
+            }
+            if (stage_reuse_group)
+                stage_reuse.configure(m.src, &basalt::kernels::cpu::expert_layout(), &g, grp.lb, grp.le, m.ring);
 
             const GroupIo before = trace_io ? snapshot() : GroupIo{};
             int hot[3] = {}, sampled[3] = {};
@@ -1009,6 +1082,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                 chunk.grouped_qsa_base = grp.qsa_begin;
                 chunk.grouped_qsa_count = grp_qsa_count;
                 chunk.ple_pending = ple_on && is_first;
+                chunk.stage_reuse = stage_reuse_group ? &stage_reuse : nullptr;
 
                 if (!chunk.execute()) return false;
 
@@ -1124,6 +1198,12 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                     if (flow > 0) break;
                 }
             }
+            if (stage_reuse_group) {
+                stage_reuse.invalidate();
+                basalt::log::info("basalt prefill", "grouped_fused_stage_reuse pos=%lld group=%zu active_chunks=%llu hits=%llu upload_saved_B=%llu",
+                    (long long) win_pos0, gi, (unsigned long long) stage_reuse.active_chunks,
+                    (unsigned long long) stage_reuse.hits, (unsigned long long) stage_reuse.upload_bytes_saved);
+            }
 
             owner.df_taps_ = orig_df_taps;
             if (use_pp) {
@@ -1178,6 +1258,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
         }
     }
 
+    if (!packed_scope.finish(err)) return false;
     // finish can clear the Stager copy marker before a subsequent disk/history failure.
     grouped_drain.finishing_guard = grouped_drain.guarded();
     const bool ok = finish();
