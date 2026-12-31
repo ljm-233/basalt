@@ -14,7 +14,7 @@ namespace basalt::prefill {
 struct FusedWaitProfile {
     struct Key {
         int64_t pos, rows, lb, le;
-        bool singleton = false;
+        bool singleton = false, first_chunk = false;
         bool operator==(const Key&) const = default;
     };
     struct Stat {
@@ -31,6 +31,7 @@ struct FusedWaitProfile {
     uint64_t stream_chunks = 0, tail_chunks = 0, layers = 0, expected_layers = 0;
     uint64_t singleton_chunks = 0, singleton_rows = 0;
     Stat all, first, group_first, split_candidate;
+    uint64_t split_candidate_first = 0;
     std::array<uint64_t, 4> group_hist{};
     Key current{};
     bool streaming = false, open = false, had_batch = false;
@@ -93,7 +94,10 @@ struct FusedWaitProfile {
                 if (!group_first.add(ns)) invalidate("overflow");
                 const size_t n = k1 - k0;
                 ++group_hist[n <= 32 ? 0 : n <= 64 ? 1 : n <= 85 ? 2 : 3];
-                if (n > 32 && !split_candidate.add(ns)) invalidate("overflow");
+                if (n > 32) {
+                    if (!split_candidate.add(ns)) invalidate("overflow");
+                    else if (current.first_chunk) ++split_candidate_first;
+                }
             }
         }
     }
@@ -119,7 +123,8 @@ struct FusedWaitProfile {
         std::snprintf(b,sizeof b,
             "fused wait host: complete=1 valid=1 chunks=%llu/%llu stream_chunks=%llu tail_chunks=%llu layers=%llu/%llu "
             "singleton_excluded=%llu singleton_rows=%llu batch_calls=%llu wait_ns=%llu first_calls=%llu first_ns=%llu group_first_calls=%llu group_first_ns=%llu "
-            "split_candidate_calls=%llu split_candidate_ns=%llu group_first_hist=%llu,%llu,%llu,%llu "
+            "split_candidate_calls=%llu split_candidate_ns=%llu split_first_calls=%llu split_later_calls=%llu "
+            "group_first_hist=%llu,%llu,%llu,%llu "
             "wait_scope=host_wait_issued_not_gpu_idle gpu_time=unknown",
             (unsigned long long)chunks, (unsigned long long)plan.size(),
             (unsigned long long)stream_chunks,(unsigned long long)tail_chunks,
@@ -129,6 +134,8 @@ struct FusedWaitProfile {
             (unsigned long long)first.calls,(unsigned long long)first.ns,
             (unsigned long long)group_first.calls,(unsigned long long)group_first.ns,
             (unsigned long long)split_candidate.calls,(unsigned long long)split_candidate.ns,
+            (unsigned long long)split_candidate_first,
+            (unsigned long long)(split_candidate.calls-split_candidate_first),
             (unsigned long long)group_hist[0],(unsigned long long)group_hist[1],
             (unsigned long long)group_hist[2],(unsigned long long)group_hist[3]);
         return b;

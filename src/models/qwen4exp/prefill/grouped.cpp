@@ -836,7 +836,8 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                 } else {
                     for (const LayerGroup& grp : groups)
                         for (size_t ci = win.chunk_begin; ci < win.chunk_end; ++ci)
-                            fused_wait.plan.push_back({pos0 + chunk_c0[ci], chunk_lens[ci], grp.lb, grp.le});
+                            fused_wait.plan.push_back({pos0 + chunk_c0[ci], chunk_lens[ci], grp.lb, grp.le,
+                                                       false, ci == win.chunk_begin});
                 }
             }
             fused_wait.enabled = !fused_wait.plan.empty();
@@ -845,11 +846,11 @@ bool Prefill::Run::execute_grouped(bool& handled) {
         }
     }
     if (fused_wait.enabled && core::exp_flag("fused_wait_gpu_samples") == 1) {
-        size_t eligible = 0;
-        for (const auto& k : fused_wait.plan) if (!k.singleton) ++eligible;
-        if (eligible) {
+        std::array<size_t,2> eligible{};
+        for (const auto& k : fused_wait.plan) if (!k.singleton) ++eligible[k.first_chunk ? 0 : 1];
+        if (eligible[0] || eligible[1]) {
             fused_gpu.emplace();
-            const auto r = fused_gpu->init(eligible);
+            const auto r = fused_gpu->init(eligible[0], eligible[1]);
             if (r != cudaSuccess) {
                 err = std::string("prefill: fused timing events: ") + cudaGetErrorString(r);
                 return false;
@@ -1068,7 +1069,8 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                 Chunk chunk(*this, chunk_c0[ci], grp.lb, grp.le);
                 chunk.grouped = !is_single;
                 if (fused_wait.enabled) {
-                    fused_wait.begin_chunk({chunk.p0, chunk.T, chunk.c_lb, chunk.c_le}, chunk.stream_all, chunk.grouped);
+                    fused_wait.begin_chunk({chunk.p0, chunk.T, chunk.c_lb, chunk.c_le, false, k == 0},
+                                           chunk.stream_all, chunk.grouped);
                     if (chunk.stream_all && fused_wait.valid) {
                         chunk.fused_wait = &fused_wait;
                         if (fused_gpu) chunk.fused_wait_gpu = &*fused_gpu;
@@ -1267,11 +1269,24 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     if (ok) grouped_drain.finishing_guard = false;
     if (ok && fused_wait.enabled) {
         (void) fused_wait.seal();
+        if (fused_gpu) {
+            // Existing successful finish() drain is the lifetime/error proof for collecting timings.
+            if (fused_wait.valid) {
+                const auto r = fused_gpu->collect(fused_wait.split_candidate.calls, fused_wait.split_candidate_first);
+                if (r != cudaSuccess) {
+                    err = std::string("prefill: collecting fused timing events: ") + cudaGetErrorString(r);
+                    return false;
+                }
+            }
+            if (const auto r = fused_gpu->release_events(); r != cudaSuccess) {
+                err = std::string("prefill: releasing fused timing events: ") + cudaGetErrorString(r);
+                return false;
+            }
+        }
         try {
             const std::string line = fused_wait.format();
             if (!line.empty()) basalt::log::info("basalt prefill", "%s", line.c_str());
             if (fused_gpu) {
-                if (fused_wait.valid) (void)fused_gpu->collect(fused_wait.split_candidate.calls);
                 const auto summary = fused_gpu->summary();
                 basalt::log::info("basalt prefill", "%s", summary.c_str());
                 if (fused_gpu->valid && fused_gpu->collected)

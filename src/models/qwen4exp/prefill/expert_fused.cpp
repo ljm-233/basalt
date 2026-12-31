@@ -68,7 +68,7 @@ bool Prefill::Run::Chunk::Experts::fused() {
             FusedWaitGpuProfile* const gpu = fw ? chunk.fused_wait_gpu : nullptr;
             FusedWaitGpuProfile::Entry* sample = nullptr;
             if (gpu && fw->valid && !fw->had_batch && l == chunk.c_lb && k-k0 > 32)
-                sample = gpu->choose(chunk.p0,l,k0,k);
+                sample = gpu->choose(chunk.p0,l,k0,k,fw->current.first_chunk);
             const auto mark = [&](unsigned phase) {
                 if (!sample) return true;
                 const auto r=gpu->mark(*sample,phase,m.cs);
