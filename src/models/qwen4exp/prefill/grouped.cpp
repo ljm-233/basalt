@@ -686,6 +686,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     GroupedPlan plan = choose_plan();
     HostBuf host_rb;
     HostBuf host_taps;
+    FusedWaitProfile fused_wait;
     GroupedDrainOnExit drain_on_exit{grouped_drain};
     const uint64_t initial_budget = budget;
     int host_failures = 0;
@@ -815,6 +816,26 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     }
 
     handled = true;
+    const bool fused_wait_scope =
+        core::exp_flag("fused_wait_profile") == 1 && disk_fp4 && streaming_mode && groups.size() > 1 && m.src != nullptr &&
+        dynamic_cast<const core::FileExpertSource*>(m.src) != nullptr && m.stager != nullptr &&
+        pos0 == 0 && m.tp_sync == nullptr && m.pp == nullptr && m.ring_peer == nullptr &&
+        m.remote_res == nullptr && m.remote_cache == nullptr && m.remote_dev < 0 &&
+        owner.adapter_ < 0 && owner.df_layers_.empty() && owner.df_taps_ == nullptr &&
+        owner.embd_rows == nullptr && !owner.beside_ && owner.next_ == nullptr;
+    if (fused_wait_scope) {
+        // Plan from the selected geometry before executing any grouped chunk.
+        // Allocation failure disables telemetry, never the serving result.
+        try {
+            for (const SuperWindow& win : plan.windows)
+                for (const LayerGroup& grp : groups)
+                    for (size_t ci = win.chunk_begin; ci < win.chunk_end; ++ci)
+                        fused_wait.plan.push_back({pos0 + chunk_c0[ci], chunk_lens[ci], grp.lb, grp.le});
+            fused_wait.enabled = !fused_wait.plan.empty();
+        } catch (...) {
+            fused_wait.enabled = false;
+        }
+    }
     if (resident_mode) {
         resident_grouped_active = true;
         // Rb owns DMA independently of the expert Stager. Arm before issuing any Rb work.
@@ -849,6 +870,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
         const int64_t win_pos0 = pos0 + win.tok_begin;
 
         if (w_chunks == 1) {
+            if (fused_wait.enabled) fused_wait.invalidate();
             if (!core::cuda_drain_error("an error was first seen between the prompt read's chunks")) {
                 err = "prefill: a CUDA error was pending between chunks";
                 return false;
@@ -1024,6 +1046,10 @@ bool Prefill::Run::execute_grouped(bool& handled) {
 
                 Chunk chunk(*this, chunk_c0[ci], grp.lb, grp.le);
                 chunk.grouped = !is_single;
+                if (fused_wait.enabled) {
+                    fused_wait.begin_chunk({chunk.p0, chunk.T, chunk.c_lb, chunk.c_le}, chunk.stream_all, chunk.grouped);
+                    if (chunk.stream_all && fused_wait.valid) chunk.fused_wait = &fused_wait;
+                }
                 chunk.grouped_first = is_first;
                 chunk.grouped_last = is_last;
                 chunk.grouped_stage_live = resident_grouped_stage_live(resident_mode, grp_has_staged_qsa);
@@ -1215,6 +1241,15 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     grouped_drain.finishing_guard = grouped_drain.guarded();
     const bool ok = finish();
     if (ok) grouped_drain.finishing_guard = false;
+    if (ok && fused_wait.enabled) {
+        (void) fused_wait.seal();
+        try {
+            const std::string line = fused_wait.format();
+            if (!line.empty()) basalt::log::info("basalt prefill", "%s", line.c_str());
+        } catch (...) {
+            // Diagnostic formatting must not change the prefill result.
+        }
+    }
     return ok;
 }
 
