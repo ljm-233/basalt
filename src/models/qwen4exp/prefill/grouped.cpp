@@ -140,6 +140,27 @@ struct GroupedDrainOnExit {
     ~GroupedDrainOnExit() { drain.confirm(); }
 };
 
+struct PackedPrefixScope {
+    basalt::kernels::KvDiskBacking* disk = nullptr;
+    bool finish(std::string& err) {
+        if (!disk) return true;
+        auto* d = disk;
+        disk = nullptr;
+        return d->end_packed_prefix(err);
+    }
+    ~PackedPrefixScope() {
+        if (!disk) return;
+        std::string err;
+        try {
+            if (finish(err)) return;
+        } catch (...) {
+            err = "exception while closing drained mirror";
+        }
+        basalt::log::error("basalt prefill", "packed prefix drain: %s", err.c_str());
+        core::end_engine(1);
+    }
+};
+
 // Temporary device slab carved into `(S - 1)` extra per-layer KV staging pools for the duration of one prompt read.
 // Always drains in-flight streams and async disk flushes before freeing so cancellation or errors never UAF.
 struct TempStageSlab {
@@ -689,6 +710,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     HostBuf host_taps;
     FusedWaitProfile fused_wait;
     std::optional<FusedWaitGpuProfile> fused_gpu;
+    PackedPrefixScope packed_scope; // destroyed only after grouped issuers and GroupedDrain have drained
     GroupedDrainOnExit drain_on_exit{grouped_drain};
     const uint64_t initial_budget = budget;
     int host_failures = 0;
@@ -885,6 +907,31 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                 file ? file->file_read_bytes() : 0, file ? file->reads() : 0,
                 file ? file->file_reads() : 0, file ? file->ram_reads() : 0};
     };
+
+    if (core::exp_flag("packed_prefix_shadow") == 1 && disk_fp4 && pos0 == 0 && LB == 0 &&
+        LE == g.n_layers && g.n_layers == 40 && total_qsa == 10 && s.page_size == 4 &&
+        m.T == 4096 && !m.pp && !m.tp_sync && m.ring_peer == nullptr && m.remote_res == nullptr &&
+        m.remote_dev < 0 && owner.adapter_ < 0 && owner.df_layers_.empty() && !owner.df_taps_ &&
+        !owner.embd_rows && ss.kv_disk && groups.size() > 1 && plan.windows.size() >= 4 &&
+        std::all_of(plan.windows.begin(), plan.windows.end(), [](const SuperWindow& w) {
+            return w.chunk_end - w.chunk_begin >= 2 && w.tok_begin % 64 == 0;
+        })) {
+        bool compatible = true;
+        for (int64_t ord = 0; ord < total_qsa; ++ord) {
+            const auto& st = ss.qsa_states[ord];
+            compatible &= st.kv_disk == ss.kv_disk && st.kv_mode == 1 && st.kv_fp4 &&
+                          !st.kv_int8 && !st.kv_hybrid && !st.kv_k8v5;
+        }
+        if (compatible) {
+            const int64_t limit = plan.windows[plan.windows.size() - 2].tok_begin / s.page_size;
+            bool enabled = false;
+            if (!ss.kv_disk->begin_packed_prefix(limit, enabled, err)) return false;
+            if (enabled) {
+                packed_scope.disk = ss.kv_disk;
+                grouped_drain.finishing_guard = true;
+            }
+        }
+    }
 
     for (const SuperWindow& win : plan.windows) {
         const size_t w_chunks = win.chunk_end - win.chunk_begin;
@@ -1263,6 +1310,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
         }
     }
 
+    if (!packed_scope.finish(err)) return false;
     // finish can clear the Stager copy marker before a subsequent disk/history failure.
     grouped_drain.finishing_guard = grouped_drain.guarded();
     const bool ok = finish();
