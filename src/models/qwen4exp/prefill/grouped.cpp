@@ -827,10 +827,16 @@ bool Prefill::Run::execute_grouped(bool& handled) {
         // Plan from the selected geometry before executing any grouped chunk.
         // Allocation failure disables telemetry, never the serving result.
         try {
-            for (const SuperWindow& win : plan.windows)
-                for (const LayerGroup& grp : groups)
-                    for (size_t ci = win.chunk_begin; ci < win.chunk_end; ++ci)
-                        fused_wait.plan.push_back({pos0 + chunk_c0[ci], chunk_lens[ci], grp.lb, grp.le});
+            for (const SuperWindow& win : plan.windows) {
+                if (win.chunk_end - win.chunk_begin == 1) {
+                    const size_t ci = win.chunk_begin;
+                    fused_wait.plan.push_back({pos0 + chunk_c0[ci], chunk_lens[ci], LB, LE, true});
+                } else {
+                    for (const LayerGroup& grp : groups)
+                        for (size_t ci = win.chunk_begin; ci < win.chunk_end; ++ci)
+                            fused_wait.plan.push_back({pos0 + chunk_c0[ci], chunk_lens[ci], grp.lb, grp.le});
+                }
+            }
             fused_wait.enabled = !fused_wait.plan.empty();
         } catch (...) {
             fused_wait.enabled = false;
@@ -870,7 +876,6 @@ bool Prefill::Run::execute_grouped(bool& handled) {
         const int64_t win_pos0 = pos0 + win.tok_begin;
 
         if (w_chunks == 1) {
-            if (fused_wait.enabled) fused_wait.invalidate();
             if (!core::cuda_drain_error("an error was first seen between the prompt read's chunks")) {
                 err = "prefill: a CUDA error was pending between chunks";
                 return false;
@@ -880,6 +885,8 @@ bool Prefill::Run::execute_grouped(bool& handled) {
             if (!chunk.execute()) return false;
             const int flow = chunk.finish();
             if (flow < 0) return false;
+            if (fused_wait.enabled)
+                fused_wait.skip_singleton({chunk.p0, chunk.T, chunk.c_lb, chunk.c_le, true});
             if (flow > 0) break;
             continue;
         }

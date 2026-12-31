@@ -14,6 +14,7 @@ namespace basalt::prefill {
 struct FusedWaitProfile {
     struct Key {
         int64_t pos, rows, lb, le;
+        bool singleton = false;
         bool operator==(const Key&) const = default;
     };
     struct Stat {
@@ -24,9 +25,11 @@ struct FusedWaitProfile {
         }
     };
     bool enabled = false, valid = true, sealed = false;
+    const char* failure = nullptr;
     std::vector<Key> plan;
     size_t chunks = 0;
     uint64_t stream_chunks = 0, tail_chunks = 0, layers = 0, expected_layers = 0;
+    uint64_t singleton_chunks = 0, singleton_rows = 0;
     Stat all, first, group_first, split_candidate;
     std::array<uint64_t, 4> group_hist{};
     Key current{};
@@ -39,25 +42,36 @@ struct FusedWaitProfile {
         return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
     }
-    void invalidate() noexcept { valid = false; }
+    void invalidate(const char* why) noexcept { if (valid) failure = why; valid = false; }
     bool chunk_done() const noexcept {
         return !open && (!streaming || next_layer == current.le);
     }
     void begin_chunk(Key k, bool stream, bool grouped) noexcept {
         if (!enabled) return;
         if (sealed || !chunk_done() || chunks >= plan.size() ||
-            !(k == plan[chunks]) || !grouped || k.rows <= 0 || k.lb < 0 || k.le <= k.lb) {
-            invalidate(); return;
+            !(k == plan[chunks]) || !grouped || k.singleton || k.rows <= 0 || k.lb < 0 || k.le <= k.lb) {
+            invalidate("chunk_identity"); return;
         }
         ++chunks; current = k; streaming = stream; next_layer = k.lb;
         if (stream) { ++stream_chunks; expected_layers += (uint64_t)(k.le - k.lb); }
         else ++tail_chunks;
     }
+    // Singleton takes the original non-grouped path and is excluded only after
+    // successful completion. Its exact planned identity is still mandatory.
+    void skip_singleton(Key k) noexcept {
+        if (!enabled) return;
+        if (sealed || !chunk_done() || chunks >= plan.size() ||
+            !(k == plan[chunks]) || !k.singleton || k.rows <= 0 || k.lb < 0 || k.le <= k.lb) {
+            invalidate("singleton_identity"); return;
+        }
+        ++chunks; current = k; streaming = false; next_layer = k.le;
+        ++singleton_chunks; singleton_rows += (uint64_t)k.rows;
+    }
     void begin_layer(int64_t l, size_t k0, size_t kend) noexcept {
         if (!enabled) return;
         if (!valid || sealed || !streaming || open || l != next_layer ||
             l < current.lb || l >= current.le || kend < k0) {
-            invalidate(); return;
+            invalidate("layer_identity"); return;
         }
         open = true; layer = l; next_k = k0; end_k = kend; e_end = 0; had_batch = false;
     }
@@ -67,26 +81,26 @@ struct FusedWaitProfile {
         if (!valid || !open || l != layer || e0 < e_end || e1 <= e0 || e1 > 256 ||
             k0 != next_k || k1 <= k0 || k1 > end_k ||
             k1 - k0 > (size_t)(e1 - e0) || t1 < t0 || !ok) {
-            invalidate(); return;
+            invalidate("batch_identity_or_failure"); return;
         }
         next_k = k1; e_end = e1;
         const uint64_t ns = t1 - t0;
-        if (!all.add(ns)) invalidate();
+        if (!all.add(ns)) invalidate("overflow");
         if (!had_batch) {
             had_batch = true;
-            if (!first.add(ns)) invalidate();
+            if (!first.add(ns)) invalidate("overflow");
             if (l == current.lb) {
-                if (!group_first.add(ns)) invalidate();
+                if (!group_first.add(ns)) invalidate("overflow");
                 const size_t n = k1 - k0;
                 ++group_hist[n <= 32 ? 0 : n <= 64 ? 1 : n <= 85 ? 2 : 3];
-                if (n > 32 && !split_candidate.add(ns)) invalidate();
+                if (n > 32 && !split_candidate.add(ns)) invalidate("overflow");
             }
         }
     }
     void end_layer(int64_t l, bool ok) noexcept {
         if (!enabled) return;
         if (!valid || !open || l != layer || next_k != end_k || !ok) {
-            invalidate(); open = false; return;
+            invalidate("layer_incomplete"); open = false; return;
         }
         open = false; ++layers; ++next_layer;
     }
@@ -94,21 +108,23 @@ struct FusedWaitProfile {
         if (!enabled || sealed) return sealed && valid;
         sealed = true;
         if (!chunk_done() || chunks != plan.size() || !stream_chunks ||
-            layers != expected_layers) invalidate();
+            layers != expected_layers) invalidate("scope_incomplete");
         return valid;
     }
     std::string format() const {
         if (!enabled || !sealed) return {};
-        if (!valid) return "fused wait host: complete=0 valid=0 scope=incomplete gpu_time=unknown";
+        if (!valid) return std::string("fused wait host: complete=0 valid=0 reason=") +
+            (failure ? failure : "unknown") + " gpu_time=unknown";
         char b[1024];
         std::snprintf(b,sizeof b,
             "fused wait host: complete=1 valid=1 chunks=%llu/%llu stream_chunks=%llu tail_chunks=%llu layers=%llu/%llu "
-            "batch_calls=%llu wait_ns=%llu first_calls=%llu first_ns=%llu group_first_calls=%llu group_first_ns=%llu "
+            "singleton_excluded=%llu singleton_rows=%llu batch_calls=%llu wait_ns=%llu first_calls=%llu first_ns=%llu group_first_calls=%llu group_first_ns=%llu "
             "split_candidate_calls=%llu split_candidate_ns=%llu group_first_hist=%llu,%llu,%llu,%llu "
             "wait_scope=host_wait_issued_not_gpu_idle gpu_time=unknown",
             (unsigned long long)chunks, (unsigned long long)plan.size(),
             (unsigned long long)stream_chunks,(unsigned long long)tail_chunks,
             (unsigned long long)layers,(unsigned long long)expected_layers,
+            (unsigned long long)singleton_chunks,(unsigned long long)singleton_rows,
             (unsigned long long)all.calls,(unsigned long long)all.ns,
             (unsigned long long)first.calls,(unsigned long long)first.ns,
             (unsigned long long)group_first.calls,(unsigned long long)group_first.ns,
