@@ -760,7 +760,8 @@ inline void plan_publish_end(const void* engine, const PublishCounts& pc, const 
     const uint32_t fail = complete ? pc.fail : 0;
     const uint32_t unknown = complete ? pc.unknown : (count > 0 ? count : plan.n);
     const bool all_ok = complete && pc.all_ok;
-    for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t emitted = count < kMaxPlanItems ? count : (uint32_t) kMaxPlanItems;
+    for (uint32_t i = 0; i < emitted; ++i) {
         const char* st = !complete ? "unknown" :
                          (i < copy_n && copy_ok && copy_ok[i] != 0) ? "ok" : "fail";
         const int32_t layer = i < plan.n ? plan.items[i].layer : -1;
@@ -776,11 +777,11 @@ inline void plan_publish_end(const void* engine, const PublishCounts& pc, const 
     std::fprintf(stderr,
                  "phase_shadow plan_end req=%llu p=%llu rid=%llu ba_win=%lld complete=%d ok=%u fail=%u unknown=%u "
                  "all_ok=%d count=%u planned=%u ranked=%lld noplace=%lld novictim=%lld nomargin=%lld reason=%s "
-                 "ns=%llu\n",
+                 "ns=%llu landed_emitted=%u landed_truncated=%u\n",
                  (unsigned long long) plan.req, (unsigned long long) plan.id, (unsigned long long) plan.rid,
                  (long long) plan.ba_win, int(complete), ok, fail, unknown, int(all_ok), count, plan.n,
                  (long long) plan.ranked, (long long) plan.noplace, (long long) plan.novictim,
-                 (long long) plan.nomargin, reason, (unsigned long long) ns);
+                 (long long) plan.nomargin, reason, (unsigned long long) ns, emitted, count - emitted);
     plan.open = false;
     plan.engine = nullptr;
 }
