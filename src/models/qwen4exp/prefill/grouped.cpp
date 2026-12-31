@@ -24,6 +24,7 @@
 #include <deque>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -707,6 +708,8 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     GroupedPlan plan = choose_plan();
     HostBuf host_rb;
     HostBuf host_taps;
+    FusedWaitProfile fused_wait;
+    std::optional<FusedWaitGpuProfile> fused_gpu;
     PackedPrefixScope packed_scope; // destroyed only after grouped issuers and GroupedDrain have drained
     GroupedDrainOnExit drain_on_exit{grouped_drain};
     const uint64_t initial_budget = budget;
@@ -837,6 +840,45 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     }
 
     handled = true;
+    const bool fused_wait_scope =
+        core::exp_flag("fused_wait_profile") == 1 && disk_fp4 && streaming_mode && groups.size() > 1 && m.src != nullptr &&
+        dynamic_cast<const core::FileExpertSource*>(m.src) != nullptr && m.stager != nullptr &&
+        pos0 == 0 && m.tp_sync == nullptr && m.pp == nullptr && m.ring_peer == nullptr &&
+        m.remote_res == nullptr && m.remote_cache == nullptr && m.remote_dev < 0 &&
+        owner.adapter_ < 0 && owner.df_layers_.empty() && owner.df_taps_ == nullptr &&
+        owner.embd_rows == nullptr && !owner.beside_ && owner.next_ == nullptr;
+    if (fused_wait_scope) {
+        // Plan from the selected geometry before executing any grouped chunk.
+        // Allocation failure disables telemetry, never the serving result.
+        try {
+            for (const SuperWindow& win : plan.windows) {
+                if (win.chunk_end - win.chunk_begin == 1) {
+                    const size_t ci = win.chunk_begin;
+                    fused_wait.plan.push_back({pos0 + chunk_c0[ci], chunk_lens[ci], LB, LE, true});
+                } else {
+                    for (const LayerGroup& grp : groups)
+                        for (size_t ci = win.chunk_begin; ci < win.chunk_end; ++ci)
+                            fused_wait.plan.push_back({pos0 + chunk_c0[ci], chunk_lens[ci], grp.lb, grp.le,
+                                                       false, ci == win.chunk_begin});
+                }
+            }
+            fused_wait.enabled = !fused_wait.plan.empty();
+        } catch (...) {
+            fused_wait.enabled = false;
+        }
+    }
+    if (fused_wait.enabled && core::exp_flag("fused_wait_gpu_samples") == 1) {
+        std::array<size_t,2> eligible{};
+        for (const auto& k : fused_wait.plan) if (!k.singleton) ++eligible[k.first_chunk ? 0 : 1];
+        if (eligible[0] || eligible[1]) {
+            fused_gpu.emplace();
+            const auto r = fused_gpu->init(eligible[0], eligible[1]);
+            if (r != cudaSuccess) {
+                err = std::string("prefill: fused timing events: ") + cudaGetErrorString(r);
+                return false;
+            }
+        }
+    }
     if (resident_mode) {
         resident_grouped_active = true;
         // Rb owns DMA independently of the expert Stager. Arm before issuing any Rb work.
@@ -905,6 +947,8 @@ bool Prefill::Run::execute_grouped(bool& handled) {
             if (!chunk.execute()) return false;
             const int flow = chunk.finish();
             if (flow < 0) return false;
+            if (fused_wait.enabled)
+                fused_wait.skip_singleton({chunk.p0, chunk.T, chunk.c_lb, chunk.c_le, true});
             if (flow > 0) break;
             continue;
         }
@@ -1071,6 +1115,14 @@ bool Prefill::Run::execute_grouped(bool& handled) {
 
                 Chunk chunk(*this, chunk_c0[ci], grp.lb, grp.le);
                 chunk.grouped = !is_single;
+                if (fused_wait.enabled) {
+                    fused_wait.begin_chunk({chunk.p0, chunk.T, chunk.c_lb, chunk.c_le, false, k == 0},
+                                           chunk.stream_all, chunk.grouped);
+                    if (chunk.stream_all && fused_wait.valid) {
+                        chunk.fused_wait = &fused_wait;
+                        if (fused_gpu) chunk.fused_wait_gpu = &*fused_gpu;
+                    }
+                }
                 chunk.grouped_first = is_first;
                 chunk.grouped_last = is_last;
                 chunk.grouped_stage_live = resident_grouped_stage_live(resident_mode, grp_has_staged_qsa);
@@ -1263,6 +1315,38 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     grouped_drain.finishing_guard = grouped_drain.guarded();
     const bool ok = finish();
     if (ok) grouped_drain.finishing_guard = false;
+    if (ok && fused_wait.enabled) {
+        (void) fused_wait.seal();
+        if (fused_gpu) {
+            // Existing successful finish() drain is the lifetime/error proof for collecting timings.
+            if (fused_wait.valid) {
+                const auto r = fused_gpu->collect(fused_wait.split_candidate.calls, fused_wait.split_candidate_first);
+                if (r != cudaSuccess) {
+                    err = std::string("prefill: collecting fused timing events: ") + cudaGetErrorString(r);
+                    return false;
+                }
+            }
+            if (const auto r = fused_gpu->release_events(); r != cudaSuccess) {
+                err = std::string("prefill: releasing fused timing events: ") + cudaGetErrorString(r);
+                return false;
+            }
+        }
+        try {
+            const std::string line = fused_wait.format();
+            if (!line.empty()) basalt::log::info("basalt prefill", "%s", line.c_str());
+            if (fused_gpu) {
+                const auto summary = fused_gpu->summary();
+                basalt::log::info("basalt prefill", "%s", summary.c_str());
+                if (fused_gpu->valid && fused_gpu->collected)
+                    for (size_t i=0; i<fused_gpu->selected; ++i) {
+                        const auto detail = fused_gpu->sample(i);
+                        basalt::log::info("basalt prefill", "%s", detail.c_str());
+                    }
+            }
+        } catch (...) {
+            // Diagnostic formatting must not change the prefill result.
+        }
+    }
     return ok;
 }
 

@@ -35,6 +35,8 @@ bool Prefill::Run::Chunk::Experts::fused() {
     const size_t per = (size_t) std::max(1, m.ring / 3);
     size_t k = seq_start[(size_t) l];
     const size_t kend = seq_start[(size_t) l + 1];
+    FusedWaitProfile* const fw = fused_nat ? chunk.fused_wait : nullptr;
+    FusedWaitLayer wait_layer(fw, l, k, kend);
     for (int32_t e = 0; e < m.g->n_expert;) {
         fused::Batch b;
         b.e0 = e;
@@ -63,7 +65,31 @@ bool Prefill::Run::Chunk::Experts::fused() {
         b.e1 = e;
         if (k > k0) {
             // one copy stream, in order: the batch's last blob covers the others
-            if (!wait_issued(k - 1) || !chunk.wait_copy(chunk.slot_for(k - 1))) return false;
+            FusedWaitGpuProfile* const gpu = fw ? chunk.fused_wait_gpu : nullptr;
+            FusedWaitGpuProfile::Entry* sample = nullptr;
+            if (gpu && fw->valid && !fw->had_batch && l == chunk.c_lb && k-k0 > 32)
+                sample = gpu->choose(chunk.p0,l,k0,k,fw->current.first_chunk);
+            const auto mark = [&](unsigned phase) {
+                if (!sample) return true;
+                const auto r=gpu->mark(*sample,phase,m.cs);
+                if (r==cudaSuccess) return true;
+                err=std::string("prefill: fused timing event record: ")+cudaGetErrorString(r);
+                return false;
+            };
+            if (sample && !mark(0)) return false;
+            if (fw) {
+                const uint64_t t0 = FusedWaitProfile::wall_now();
+                const bool issued = wait_issued(k - 1);
+                const uint64_t t1 = FusedWaitProfile::wall_now();
+                fw->wait(l, b.e0, b.e1, k0, k, t0, t1, issued);
+                if (!issued) return false;
+                if (sample) sample->host_ns=t1>=t0?t1-t0:0;
+            } else if (!wait_issued(k - 1)) {
+                return false;
+            }
+            if (sample && !mark(1)) return false;
+            if (!chunk.wait_copy(chunk.slot_for(k - 1))) return false;
+            if (sample && !mark(2)) return false;
         }
         if (fused_nat) {
             const auto& f = lay.fmt[(size_t) l];
@@ -84,6 +110,7 @@ bool Prefill::Run::Chunk::Experts::fused() {
             give_back(consumed);
         }
     }
+    wait_layer.succeed();
     return true;
 }
 
