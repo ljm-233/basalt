@@ -349,6 +349,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         basalt::log::error("basalt generate", "mmq_required_first requires mmq_ready_lookahead=1");
         return 2;
     }
+    if (basalt::core::exp_flag("mmq_ready_lookahead") == 1 &&
+        basalt::core::exp_flag("resident_grouped") == 1) {
+        basalt::log::error("basalt generate", "mmq_ready_lookahead cannot be combined with resident_grouped=1");
+        return 2;
+    }
     if ((basalt::core::exp_flag("mmq_ready_lookahead") == 1 ||
          basalt::core::exp_flag("mmq_gpu_timeline") == 1) &&
         (!o.serve || !no_spec || o.spec != 1 || !a3b_pack || dense_pack || o.kv != "nvfp4" ||
