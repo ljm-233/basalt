@@ -601,8 +601,15 @@ void guard_judge(const HostMemory& hm, bool have_hm, uint64_t fallback_avail = 0
     const uint64_t avail = sample.available;
     const uint64_t floor = sample.floor;
     const bool known = have_hm || avail > 0;
+    // A failed reading is not recovery and must not reset the pressure clock or commit judgement.
+    if (!known) return;
     const uint64_t hard = ram_hard_floor(floor);
     const bool below = known && floor > 0 && avail < floor;
+    // A positive fallback is only host telemetry; it cannot release a previously binding
+    // cgroup, commit, or other pressured judgement. It can still escalate host pressure.
+    const bool partial_protected = !have_hm &&
+        (g.judged != RamLevel::Ok || g.cgroup || g.commit || g.commit_low.load());
+    if (partial_protected && !below) return;
     // the stall reading only matters below the floor
     const MemoryStalls stalls = below ? memory_stalls() : MemoryStalls{};
     const uint64_t below_ms = g.below.update(
@@ -612,8 +619,9 @@ void guard_judge(const HostMemory& hm, bool have_hm, uint64_t fallback_avail = 0
                                ? RamLevel::Critical
                                : ram_level(avail, floor, hard, stalls, below_ms);
     const RamLevel was = g.judged;
-    // A low commit charge sheds what the engine can spare and refuses new parks; it says nothing about the RAM.
-    const bool commit_low = have_hm && hm.commit_available < configured;
+    if (partial_protected && level <= was) return;
+    // Only complete telemetry may clear a known low commit charge.
+    const bool commit_low = have_hm ? hm.commit_available < configured : g.commit_low.load();
     const bool commit_drop = commit_low && !g.commit_low.load();
     {
         std::lock_guard<std::mutex> lock(g.guard_mu);
@@ -780,6 +788,19 @@ void ram_guard_pause(bool paused) {
         }
     }
     g.epoch.set_paused(paused);
+}
+
+void ram_guard_refresh() {
+    RamGuardState& g = ram_guard();
+    std::lock_guard<std::mutex> judge(g.judge_mu);
+    if (!g.on.load() || RamGuardEpoch::paused(g.epoch.sample())) return;
+    HostMemory hm;
+    const bool have_hm = read_host_available_memory(hm, "", "", "", "");
+    // Use only a complete reading here. A fallback omits cgroup/commit state; it must not
+    // clear a stricter published judgement in a synchronous recovery path.
+    if (have_hm) guard_judge(hm, true);
+    // A poll that started during the reading must not overwrite the synchronous result.
+    g.epoch.invalidate();
 }
 
 }  // namespace basalt::platform

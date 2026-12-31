@@ -1,4 +1,6 @@
 #include "models/qwen4exp/serve/slot_read.hpp"
+#include "models/qwen4exp/prefill/resident_text_scope.hpp"
+#include <thread>
 
 #include <algorithm>
 #include <cstdint>
@@ -151,6 +153,27 @@ bool check_read_cells() {
 // Model the row address at capture time, not the contents of the position table.
 // A window supplies the slot offset in its index; prompt kernels supply only the cell.
 int main() {
+    using namespace basalt::prefill::detail;
+    for (int mask = 0; mask < 64; ++mask) {
+        if (resident_vision_text(mask & 1, mask & 2, mask & 4, mask & 8, mask & 16, mask & 32) != (mask == 1))
+            return 1;
+    }
+    int a = 0, b = 0;
+    if (resident_text_allowed(&a, true) || !resident_text_allowed(&a, false)) return 1;
+    {
+        const ResidentTextScope eligible(&a, true);
+        if (!resident_text_allowed(&a, true) || resident_text_allowed(&b, true)) return 1;
+        bool cross_thread = true;
+        std::thread worker([&] { cross_thread = resident_text_allowed(&a, true); });
+        worker.join();
+        if (cross_thread) return 1;
+        {
+            const ResidentTextScope image(&b, false);
+            if (resident_text_allowed(&a, true) || resident_text_allowed(&b, true)) return 1;
+        }
+        if (!resident_text_allowed(&a, true)) return 1;
+    }
+    if (resident_text_allowed(&a, true)) return 1;
     if (!check_prompt_writes()) {
         std::fprintf(stderr, "prompt draft K/V dispatch or store round trip failed\n");
         return 1;

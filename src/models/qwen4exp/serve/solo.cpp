@@ -295,6 +295,14 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     }
     basalt::core::phase_shadow::Scope shadow(shadow_trace && shadow_excl == basalt::core::phase_shadow::ExclNone && shadow_attempt.pending,
                                &drive.d, r.pos, ba_win, &shadow_attempt, shadow_ci);
+    // Known reply windows only; folded prompt reads do not belong in this timing.
+    const bool cpu_diag = slot.solo_dispatch_.enabled && r.output_remaining > 0;
+    const auto dispatch_snapshot = [&] {
+        return SoloDispatchProfile::Snapshot{{drive.d.ms_plan, drive.d.ms_actq, drive.d.ms_jobs,
+                                              drive.d.ms_run, drive.cpu_ms}, drive.calls};
+    };
+    SoloDispatchProfile::Snapshot before;
+    if (cpu_diag) before = dispatch_snapshot();
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
     shadow.finish(ran && !drive.d.failed, drive.d.layers);
     drive.d.usage_weight = 1.0f;
@@ -312,6 +320,7 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     if (r.row_tokens != nullptr) std::copy(solo_out, solo_out + r.n_tokens, r.row_tokens);
     if (r.next_token != nullptr) *r.next_token = solo_out[r.n_tokens - 1];
     if (r.logits != nullptr && !ver.copy_logits(r.n_tokens - 1, r.logits)) return {Status::Error, "qwen4exp: the logits read failed"};
+    if (cpu_diag) slot.solo_dispatch_.add(before, dispatch_snapshot());
     return {};
 }
 

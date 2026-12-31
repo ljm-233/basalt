@@ -3,6 +3,7 @@
 #include "state.hpp"
 #include "layout.hpp"
 #include "stream_copy.hpp"
+#include "fused_stage_reuse.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
@@ -17,6 +18,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/adapters.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <initializer_list>
 #include <string>
@@ -73,6 +75,7 @@ struct Prefill::Run {
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
+    bool resident_grouped_active = false;
 };
 
 struct Prefill::Run::Chunk {
@@ -121,6 +124,9 @@ struct Prefill::Run::Chunk {
     const uint8_t* remote_blob(int64_t l, int32_t e) { return run.remote_blob(l, e); }
     bool copy_ahead(int64_t L);
     bool stage(int sl, const StreamEntry& en, size_t bytes, bool skip, std::string& error);
+    int slot_for(size_t idx) const;
+    bool fused_nat_layer(int64_t l) const;
+    void confirm_stage_reuse();
     bool wait_copy(int sl, cudaStream_t stream);
     bool wait_copy(int sl) { return wait_copy(sl, m.cs); }
     bool record_used(int sl, cudaStream_t stream);
@@ -169,6 +175,11 @@ struct Prefill::Run::Chunk {
     bool grouped_last = false;
     bool grouped_stage_live = false;
     bool grouped_rb_preloaded = false;
+    FusedStageReuse* stage_reuse = nullptr;  ///< group-local only; null keeps the original ring order
+    bool stage_reuse_active = false;
+    bool stage_reuse_candidate = false;
+    size_t stage_reuse_key_count = 0;
+    std::array<FusedStageReuse::Key, FusedStageReuse::kSticky> stage_reuse_keys{};
     uint16_t* grouped_rb_host = nullptr;
     const basalt::kernels::KvHostPools* grouped_stages = nullptr;
     int64_t grouped_qsa_base = 0;

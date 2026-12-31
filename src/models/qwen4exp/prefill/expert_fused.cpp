@@ -10,6 +10,16 @@
 namespace basalt::prefill {
 using namespace detail;
 
+bool Prefill::Run::Chunk::fused_nat_layer(int64_t l) const {
+    if (!stream_all || expert_steps || l < 0) return false;
+    const auto& lay = lay0;
+    if (!lay.native || (size_t) l >= lay.fmt.size()) return false;
+    const MmqPlan& mp = mmq_plan();
+    if (!mp.any || (size_t) l >= mp.layer.size() || !mp.layer[(size_t) l]) return false;
+    const auto& f = lay.fmt[(size_t) l];
+    return fused::native_supported(f.gu_type, f.d_type, f.up_type, (int) f.n_embd, (int) f.n_ff);
+}
+
 bool Prefill::Run::Chunk::Experts::fused() {
     if (static bool said = false; !said) {
         said = true;
@@ -32,7 +42,7 @@ bool Prefill::Run::Chunk::Experts::fused() {
         for (; e < m.g->n_expert && e - b.e0 < fused::kMaxBatch; ++e) {
             if (k < kend && seq[k].e == e) {
                 if (k - k0 == per) break;
-                b.blob[e - b.e0] = m.stage_dev[k % (size_t) m.ring];
+                b.blob[e - b.e0] = m.stage_dev[chunk.slot_for(k)];
                 ++k;
             } else {                  // not streamed: resident (the walk streams all others)
                 const int32_t rs = m.host_res ? m.host_res[(size_t) l * m.g->n_expert + e] : -1;
@@ -53,7 +63,7 @@ bool Prefill::Run::Chunk::Experts::fused() {
         b.e1 = e;
         if (k > k0) {
             // one copy stream, in order: the batch's last blob covers the others
-            if (!wait_issued(k - 1) || !chunk.wait_copy((int) ((k - 1) % (size_t) m.ring))) return false;
+            if (!wait_issued(k - 1) || !chunk.wait_copy(chunk.slot_for(k - 1))) return false;
         }
         if (fused_nat) {
             const auto& f = lay.fmt[(size_t) l];
@@ -65,8 +75,9 @@ bool Prefill::Run::Chunk::Experts::fused() {
             fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
         }
         for (size_t kk = k0; kk < k; ++kk) {
-            if (!chunk.record_used((int) (kk % (size_t) m.ring), m.cs)) return false;
-            m.used_of[kk % (size_t) m.ring] = (int) (kk % (size_t) m.ring);
+            const int sl = chunk.slot_for(kk);
+            if (!chunk.record_used(sl, m.cs)) return false;
+            m.used_of[sl] = sl;
         }
         if (k > k0) {
             consumed = k;

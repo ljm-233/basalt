@@ -177,7 +177,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     const bool staged = st.kv_mode == 1;
     const bool disk_kv = staged && st.kv_disk != nullptr;
     const basalt::kernels::KvHostPools& stage_pool =
-        (grouped_stages != nullptr && qsa_index >= grouped_qsa_base &&
+        (staged && grouped_stages != nullptr && qsa_index >= grouped_qsa_base &&
          qsa_index < grouped_qsa_base + grouped_qsa_count)
             ? grouped_stages[qsa_index - grouped_qsa_base]
             : m.stage;
