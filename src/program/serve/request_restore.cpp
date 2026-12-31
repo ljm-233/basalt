@@ -310,10 +310,13 @@ Flow Request::restore() {
     // RAM that stayed low through a whole wait sits there (the machine's steady state): the requests after it start
     // at once, until the guard reads RAM back above its floor.
     mark_first_phase(FirstTokenTiming::Match);
-    const basalt::platform::RamLevel ram_at_start = basalt::platform::ram_guard_level();
+    basalt::platform::RamLevel ram_at_start = basalt::platform::ram_guard_level();
     if (ram_at_start == basalt::platform::RamLevel::Ok) runtime_.ram_low_steady = false;
-    if (!runtime_.batch_on() && (ram_at_start != basalt::platform::RamLevel::Ok || basalt::platform::ram_guard_commit_low()))
+    if (!runtime_.batch_on() && (ram_at_start != basalt::platform::RamLevel::Ok || basalt::platform::ram_guard_commit_low())) {
         runtime_.shed_if_low();
+        ram_at_start = basalt::platform::ram_guard_level();
+        if (ram_at_start == basalt::platform::RamLevel::Ok) runtime_.ram_low_steady = false;
+    }
     if (!runtime_.batch_on() && ram_at_start != basalt::platform::RamLevel::Ok) {
         if (runtime_.ram_low_steady) {
             uint64_t avail = 0, floor = 0;

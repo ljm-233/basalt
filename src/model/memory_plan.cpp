@@ -329,7 +329,28 @@ std::string memory_json(const ModelAdapter& adapter, MemoryAsk ask) {
         const int64_t fits = starts > 0 ? largest_context(kContextStep, starts, kContextStep, [&](int64_t c) { return at(c, true); }) : 0;
         largest += (largest.empty() ? "" : ",") + quote(kv) + ":{\"starts\":" + inum(starts) + ",\"fits\":" + inum(fits) + "}";
     }
-    return "{" + plan_json(plan) + ",\"largest_context\":{" + largest + "}}";
+    // With an explicit expert-cache target on one card, retaining that target is useful even when
+    // retaining every expert is impossible. Like largest_context, this varies the launch context.
+    std::string requested;
+    const int64_t target = ask.req.expert_cache;
+    if (target > 0 && plan.experts_total > 0 && ask.cards.size() == 1 && plan.cards.size() == 1 &&
+        plan.cards[0].role == "main" && plan.cards[0].sessions == 0) {
+        const int64_t hi = std::max<int64_t>(plan.longest, kContextStep);
+        const int64_t keeps = target > plan.experts_total ? 0 : largest_context(kContextStep, hi, kContextStep,
+            [&](int64_t ctx) {
+                MemoryAsk a = ask;
+                a.context = ctx;
+                MemoryPlan p;
+                adapter.plan_memory(a, p);
+                if (!p.reason.empty() || p.cards.size() != 1 || p.cards[0].role != "main" || p.cards[0].sessions != 0)
+                    return false;
+                settle(p);
+                return p.verdict != "no" && p.cards[0].experts >= target && p.cards[0].experts_full >= target;
+            });
+        requested = ",\"requested_expert_launch\":{\"slots\":" + inum(target) +
+                    ",\"max_context\":" + inum(keeps) + ",\"step\":" + inum(kContextStep) + "}";
+    }
+    return "{" + plan_json(plan) + ",\"largest_context\":{" + largest + "}" + requested + "}";
 }
 
 }  // namespace basalt::model
