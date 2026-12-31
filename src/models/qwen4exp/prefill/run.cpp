@@ -1,4 +1,5 @@
 #include "run.hpp"
+#include "mmq_gpu_timeline.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -26,6 +27,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
     }
     Run run(*this, tokens, n, pos0, err);
+    std::unique_ptr<MmqGpuTimeline> gpu_timeline;
+    MmqGpuTimeline::Bind gpu_bind(nullptr);   // even an uninstrumented nested run must not inherit a caller
+    if (core::exp_flag("mmq_gpu_timeline") == 1 && !beside_ && !run.m.tp_sync && !run.ss.kv_disk) {
+        gpu_timeline = std::make_unique<MmqGpuTimeline>();
+        if (!gpu_timeline->init(err)) return false;
+        MmqGpuTimeline::active = gpu_timeline.get();
+    }
     bool ok = false;
     // Early return or exception skips Run::finish(); Chunk has already unwound and joined the
     // issuer thread while Run's OnDevice guard is still active. Abort any shared TP PLE wait before
@@ -194,6 +202,7 @@ bool Prefill::Run::finish() {
     static const bool tp_check = basalt::core::exp_flag("qsa_two_pass_check", 0) != 0 &&
                                  basalt::core::exp_flag("qsa_select_3x", 0) == 0;
     if (tp_check) log_two_pass_counts(m.cs);
+    if (auto* timeline = MmqGpuTimeline::active; timeline && !timeline->report(err)) return false;
     owner.stats_.ms_total += ms_since(t_start);
     return true;
 }

@@ -1,5 +1,7 @@
 #include "experts.hpp"
 #include "mmq_wait_diag.hpp"
+#include "mmq_ready_lookahead.hpp"
+#include "mmq_gpu_timeline.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -121,6 +123,73 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                     meter.emplace(start);
             }
         }
+        static const bool ready_ahead_requested = core::exp_flag("mmq_ready_lookahead") == 1;
+        static const bool required_first = core::exp_flag("mmq_required_first") == 1;
+        auto* const gpu_timeline = MmqGpuTimeline::active;
+        bool ready_ahead = (ready_ahead_requested || gpu_timeline) && in_place && !mx8_l &&
+            mmq_gt == GGML_TYPE_IQ3_XXS && mmq_ut == GGML_TYPE_IQ3_XXS && mmq_dt == GGML_TYPE_IQ4_NL &&
+            !chunk.expert_steps && !m.tp_sync && !ppc && !m.ring_peer && !m.remote_res && order_peer.empty() &&
+            !rows_cpu && !n_cpu && !cpu_fut.valid() && rows_local == T * K && first_stage && LB == 0 &&
+            LE == g.n_layers && chunk.c_lb == LB && chunk.c_le == LE && !ss.kv_disk &&
+            g.n_layers == 40 && g.n_expert == 256 && m.stager && m.stager->ready_wait && m.host_res && m.cache;
+        uint32_t ready_gen = 0;
+        if (ready_ahead) {
+            const auto& st = *m.stager;
+            const auto head = st.head.load(std::memory_order_acquire);
+            ready_gen = uint32_t(head >> 32);
+            size_t jobs = 0;
+            const bool current_ahead = ahead_n > 0 && m.ahead_layer[l & 1] == l;
+            const auto& ahead_slots = m.ahead_slot[l & 1];
+            // Reject mixed/pinned/peer staging and empty starts; their original walk remains unchanged.
+            for (size_t j = 0; ready_ahead && j < order.size(); ++j) {
+                if (!mmq_ahead_mapping_clear(current_ahead, ahead_slots.data(), ahead_slots.size(), (size_t) order[j])) {
+                    ready_ahead = false;
+                    break; // an actual earlier copy uses a distinct slot; retain original walk
+                }
+                const int job = job_of[j];
+                if (job < 0) {
+                    ready_ahead = m.host_res[(size_t) l * m.g->n_expert + order[j]] >= 0;
+                } else {
+                    ready_ahead = st.kRing > 0 && (size_t) job == jobs && jobs < st.jobs.size() &&
+                        jobs < st.ready_cap && st.jobs[jobs].fd >= 0 &&
+                        (size_t) (job % st.kRing) < st.pinned.size() && st.pinned[job % st.kRing];
+                    ++jobs;
+                }
+            }
+            ready_ahead = ready_ahead && st.ready && ready_gen == st.gen && jobs > 0 && jobs == st.jobs.size() &&
+                jobs == ((head >> 16) & 0xffffu) && st.issued.load(std::memory_order_acquire) == 0;
+            if (ready_ahead && ready_ahead_requested) {
+                static std::atomic<bool> announced{false};
+                if (!announced.exchange(true, std::memory_order_relaxed))
+                    basalt::log::info("basalt prefill", "MMQ ready lookahead: active on eligible native in-place path");
+                if (required_first) {
+                    static std::atomic<bool> first_announced{false};
+                    if (!first_announced.exchange(true, std::memory_order_relaxed))
+                        basalt::log::info("basalt prefill", "MMQ required-first: active on eligible native in-place path");
+                }
+            }
+        }
+        // Reserve all eligible group descriptors before lookahead can issue a later group's copy.
+        std::array<MmqGpuTimeline::Sample*, 16> timeline{};
+        if (ready_ahead && gpu_timeline && order.size() <= timeline.size() * MMQ_GROUP) {
+            for (size_t first = 0; first < order.size(); first += MMQ_GROUP) {
+                int last_file = -1;
+                for (size_t j = first; j < std::min(order.size(), first + MMQ_GROUP); ++j)
+                    if (job_of[j] >= 0) last_file = (int) j;
+                timeline[first / MMQ_GROUP] = gpu_timeline->reserve(p0, l, first / MMQ_GROUP, last_file);
+            }
+        }
+        ready_ahead = ready_ahead && ready_ahead_requested;
+        const auto sample_at = [&](size_t j) -> MmqGpuTimeline::Sample* {
+            const size_t g = j / MMQ_GROUP;
+            return g < timeline.size() ? timeline[g] : nullptr;
+        };
+        const auto timeline_ready = [&](size_t j) {
+            auto* s = sample_at(j);
+            if (!s || ((j + 1) % MMQ_GROUP && j + 1 != order.size())) return true;
+            s->host_ready = StagerWaitProfile::wall_now();
+            return MmqGpuTimeline::mark(*s, MmqGpuTimeline::Ready, m.cs, err);
+        };
         const auto before_compute = [&](size_t j) noexcept {
             if (meter && ((j + 1) % MMQ_GROUP == 0 || j + 1 == order.size())) {
                 meter->sample(snap(), false);
@@ -129,8 +198,31 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
         };
         for (size_t j = 0; j < order.size(); ++j) {
             if (meter && j % MMQ_GROUP == 0) meter->open(StagerWaitProfile::wall_now());
+            if (auto* s = sample_at(j); s && j % MMQ_GROUP == 0) {
+                s->host_begin = StagerWaitProfile::wall_now();
+                if (!MmqGpuTimeline::mark(*s, MmqGpuTimeline::Open, m.cs, err)) return false;
+            }
             while (staged < order.size() && staged <= j + lookahead) {
-                if (!stage_one(staged)) return false;
+                if (ready_ahead && mmq_ahead_future(j, staged, MMQ_GROUP)) {
+                    const auto& st = *m.stager;
+                    if (const cudaError_t e = st.status(&a_stop); e != cudaSuccess) {
+                        err = std::string("prefill: expert host buffer readiness: ") + cudaGetErrorString(e);
+                        return false;
+                    }
+                    if (uint32_t(st.head.load(std::memory_order_acquire) >> 32) != ready_gen) {
+                        err = "prefill: expert staging generation changed during the MMQ walk";
+                        return false;
+                    }
+                    const int job = job_of[staged];
+                    const int state = job >= 0 ? st.ready[(size_t) job].load(std::memory_order_acquire) : kStagerReadyReady;
+                    if (!mmq_ahead_admit_future(required_first, state))
+                        break; // current group goes first; future may overlap only after submission in priority mode
+                }
+                auto* s = sample_at(staged);
+                if (s && s->last_file == (int) staged) {
+                    MmqGpuTimeline::CopyBind bind(s);
+                    if (!stage_one(staged)) return false;
+                } else if (!stage_one(staged)) return false;
                 if (meter) {
                     const int job = job_of[staged];
                     const auto& st = *m.stager;
@@ -149,12 +241,14 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                 const uint8_t* bd = rs >= 0 && m.cache ? m.cache->device_slot(rs)
                                     : m.ring_peer      ? m.ring_peer->slot_ptr(l, e) : nullptr;
                 before_compute(j);
-                if (!compute(j, bd, -1)) return false;
+                if (!timeline_ready(j) || !compute(j, bd, -1)) return false;
             } else {
                 if (!experts.chunk.wait_copy(stage_of[j])) return false;
                 before_compute(j);
-                if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j])) return false;
+                if (!timeline_ready(j) || !compute(j, m.stage_dev[stage_of[j]], stage_of[j])) return false;
             }
+            if (auto* s = sample_at(j); s && ((j + 1) % MMQ_GROUP == 0 || j + 1 == order.size()))
+                if (!MmqGpuTimeline::mark(*s, MmqGpuTimeline::Done, m.cs, err)) return false;
         }
         if (meter) {
             const auto& p = m.stager->wait_profile.producer[(size_t) StagerProducerKind::Pread];

@@ -113,11 +113,12 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
             else if (key == "disk_group_qsa_cap" || key == "disk_group_io" || key == "checkpoint_pool_lazy" || key == "window_admission" || key == "ple_chunk_dedup" ||
                      key == "ple_direct_decode_parallel" || key == "ple_chunk_receipt" || key == "kv_capacity_forecast" ||
                      key == "resident_grouped" || key == "disk_reverse_windows" || key == "grouped_fused_stage_reuse" ||
-                     key == "packed_prefix_shadow" || key == "iq_ready_observe") {
+                     key == "packed_prefix_shadow" || key == "iq_ready_observe" ||
+                     key == "mmq_ready_lookahead" || key == "mmq_gpu_timeline" || key == "mmq_required_first") {
                 model::FlagValue n;
                 if (!model::read_number(key.c_str(), kv.c_str() + eq + 1, model::FlagKind::Int, n, code)) return true;
                 if (n.number < 0 || (key != "disk_group_qsa_cap" && n.number > 1)) {
-                    basalt::log::error("basalt generate", "disk_group_qsa_cap must be nonnegative; disk_group_io, checkpoint_pool_lazy, window_admission, ple_chunk_dedup, ple_direct_decode_parallel, ple_chunk_receipt, kv_capacity_forecast, resident_grouped, disk_reverse_windows, grouped_fused_stage_reuse, packed_prefix_shadow and iq_ready_observe 0 or 1");
+                    basalt::log::error("basalt generate", "disk_group_qsa_cap must be nonnegative; disk_group_io, checkpoint_pool_lazy, window_admission, ple_chunk_dedup, ple_direct_decode_parallel, ple_chunk_receipt, kv_capacity_forecast, resident_grouped, disk_reverse_windows, grouped_fused_stage_reuse, packed_prefix_shadow, iq_ready_observe, mmq_ready_lookahead, mmq_gpu_timeline and mmq_required_first 0 or 1");
                     code = 2;
                     return true;
                 }
