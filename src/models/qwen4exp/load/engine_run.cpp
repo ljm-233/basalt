@@ -357,6 +357,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                            "with no drafters/adapters and fixed --prefill 4096");
         return 2;
     }
+    if (basalt::core::exp_flag("resident_grouped_fixed_chunk") == 1 && !resident_grouped_exp) {
+        basalt::log::error("basalt generate", "resident_grouped_fixed_chunk requires resident_grouped=1");
+        return 2;
+    }
     const bool disk_reverse_exp = basalt::core::exp_flag("disk_reverse_windows") == 1;
     const bool disk_group_exp = basalt::core::exp_flag("disk_group_qsa_cap") > 0 ||
                                 basalt::core::exp_flag("disk_group_io") == 1 || disk_reverse_exp;

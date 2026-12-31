@@ -201,6 +201,22 @@ inline GroupedPlan plan_resident_grouped(const GroupedPlanInput& in) {
     return plan;
 }
 
+// Price only the observed balanced 3840 geometry at the already-supported fixed width.
+inline bool prefer_resident_fixed_chunk(int64_t tokens, int64_t balanced, int64_t cap, int64_t head,
+                                        uint64_t row_bytes, uint64_t host_budget) {
+    constexpr int64_t width = kResidentGroupedChunkTokens;
+    if (balanced != 3840 || cap != width || head != 0 || tokens <= 0 ||
+        tokens > width * (int64_t) kResidentGroupedMaxChunks)
+        return false;
+    GroupedPlanInput in;
+    in.n_groups = 5;
+    in.rb_row_bytes = row_bytes;
+    in.host_budget_bytes = host_budget;
+    for (int64_t left = tokens; left > 0; left -= width)
+        in.chunk_lens.push_back(std::min(left, width));
+    return plan_resident_grouped(in).use_grouped;
+}
+
 /// Decides whether layer-grouped prefill beats chunk-major prefill under the hardware bandwidth and host RAM budget.
 inline GroupedPlan plan_layer_grouped(const GroupedPlanInput& in) {
     GroupedPlan plan;

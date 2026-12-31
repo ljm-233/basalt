@@ -12,6 +12,9 @@
 #include "session.hpp"
 #include "slot_read.hpp"
 #include "tp_prompt_coord.hpp"
+#include "../prefill/grouped_plan.hpp"
+#include "../prefill/resident_text_scope.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <chrono>
 #include <system_error>
@@ -570,10 +573,37 @@ bool PromptRead::lend(int64_t tokens, int64_t end, std::string& e, int64_t chunk
     }
     auto [want_full, head_tok] = serve_loans::one_card_chunks(tokens, cap, rt_.prompt_head(beside_));
     // a chunk the read must have: a split read's, or the one the read this continues had (if it fits)
-    const int64_t fixed_chunk = chunk > 0 ? chunk : (resumed_chunk > 0 && resumed_chunk <= cap) ? resumed_chunk : 0;
+    int64_t fixed_chunk = chunk > 0 ? chunk : (resumed_chunk > 0 && resumed_chunk <= cap) ? resumed_chunk : 0;
     if (fixed_chunk > 0) {
         want_full = fixed_chunk;
         head_tok = chunk > 0 ? head : 0;
+    }
+    // The fixed width needs a larger loan. Keep existing admission, mapping, and host-budget limits.
+    static const bool prefer_fixed = basalt::core::exp_flag("resident_grouped_fixed_chunk") == 1;
+    using namespace basalt::prefill::detail;
+    if (prefer_fixed && fixed_chunk == 0 && resumed_chunk == 0 && !beside_ && rt_.pf_parts.size() == 1 &&
+        rt_.g.n_layers == 40 && rt_.g.n_qsa_layers() == 10 && rt_.g.hc_dim() == 4 * rt_.g.n_embd &&
+        rt_.o.prefill_chunk == 4096 && resident_text_allowed(&rt_.sp, !rt_.mrope_host.empty()) &&
+        want_full == 3840 && cap == 4096 && head_tok == 0 &&
+        prefer_resident_fixed_chunk(tokens, want_full, cap, head_tok,
+            (uint64_t) rt_.g.hc_dim() * sizeof(uint16_t),
+            resident_grouped_host_budget_bytes(basalt::platform::process_memory().avail_mib))) {
+        PfPart& p = rt_.pf_parts.front();
+        const basalt::core::OnDevice on(p.dev);
+        if (p.first >= 0 && on.ok()) {
+            const int64_t slots = rt_.part_slots(p, cap), live = p.cache->slots();
+            if (slots > 0 && slots + 128 <= live) {
+                const int32_t first = std::max<int32_t>(p.first, (int32_t) (live - slots));
+                const uint64_t off = p.cache->bytes_of(first), span = rt_.part_bytes(p, first);
+                const uint64_t mapped = p.cache->mapped_bytes();
+                const uint64_t need = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, cap);
+                if (off <= mapped && span <= mapped - off && need > 0 && need <= span) {
+                    fixed_chunk = want_full = cap;
+                    basalt::log::info("basalt batch", "resident grouped fixed chunk: balanced 3840 -> 4096, tokens=%lld",
+                                      (long long) tokens);
+                }
+            }
+        }
     }
     rt_.sp.set_head_chunk(head_tok);
     // the loans lie in every loaned part's cache for the shared chunk relend() chose (the least over the parts): a read
