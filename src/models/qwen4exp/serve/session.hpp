@@ -4,6 +4,7 @@
 
 #include "engine.hpp"
 #include "fixed_prefix.hpp"
+#include "solo_dispatch_profile.hpp"
 #include "basalt/core/head_draws.hpp"
 #include <limits>
 
@@ -185,6 +186,7 @@ private:
     friend class Engine;
     Engine& e_;
     const int b_;
+    mutable SoloDispatchProfile solo_dispatch_;
     // the GDN fold's generation of the slot's state when this session took it (a zero at position 0 or a restore): a keep
     // names it, and the verifier refuses one whose slot changed hands since
     uint32_t gen_ = 0;

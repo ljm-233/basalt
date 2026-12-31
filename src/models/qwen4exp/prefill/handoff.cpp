@@ -19,6 +19,7 @@ bool Prefill::Run::Chunk::finish_staging() {
             return false;
         }
     }
+    confirm_stage_reuse();
     return true;
 }
 

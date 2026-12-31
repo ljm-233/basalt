@@ -8,6 +8,7 @@
 // dedup slot mixed up shows as a mismatch rather than as plausible data.
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/platform/direct_file.hpp"
@@ -649,6 +650,33 @@ int window_prefetch_check(const std::string& dir) {
             direct.prefetch_batch(rows.data(), T);
             CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "gather_batch: %s", err.c_str());
             same(rows, T, got, "window longer than the ring");
+        }
+        {   // One large chunk must preserve all row outputs, including duplicate and out-of-range rows.
+            const size_t T = 256;
+            std::vector<uint32_t> rows(T * k::PLE_N_HEADS);
+            for (size_t i = 0; i < rows.size(); ++i)
+                rows[i] = (i % 97 == 0) ? (N + (uint32_t) (i % 7)) : (uint32_t) ((i * 131u) % 512u);
+            std::vector<float> got(T * k::NG_N_EMBD);
+            CHECK(direct.gather_rows(rows.data(), T, got.data(), err), "large gather_rows: %s", err.c_str());
+            same(rows, T, got, "large direct gather_rows");
+        }
+        {   // Whole-chunk Direct dedup's serial and parallel decode must produce exactly the same floats.
+            const size_t T = 4096;
+            std::vector<uint32_t> rows(T * k::PLE_N_HEADS);
+            for (size_t i = 0; i < rows.size(); ++i)
+                rows[i] = (i % 97 == 0) ? (N + (uint32_t) (i % 7)) : (uint32_t) ((i * 131u) % 512u);
+            std::vector<float> serial(T * k::NG_N_EMBD), parallel(serial.size());
+            auto& exp = basalt::core::diagnostics().exp;
+            exp["ple_chunk_dedup"] = 1;
+            exp["ple_direct_decode_parallel"] = 0;
+            const bool serial_ok = direct.gather_rows(rows.data(), T, serial.data(), err);
+            exp["ple_direct_decode_parallel"] = 1;
+            const bool parallel_ok = direct.gather_rows(rows.data(), T, parallel.data(), err);
+            exp.erase("ple_direct_decode_parallel"); exp.erase("ple_chunk_dedup");
+            CHECK(serial_ok && parallel_ok, "whole-chunk direct gather: %s", err.c_str());
+            CHECK(std::memcmp(serial.data(), parallel.data(), serial.size() * sizeof(float)) == 0,
+                  "whole-chunk Direct serial/parallel float bytes differ");
+            if (parallel_ok) same(rows, T, parallel, "parallel whole-chunk direct gather");
         }
         {   // a decode thread beside a prompt thread
             std::atomic<bool> stop{false};

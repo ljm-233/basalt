@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "mmq_wait_diag.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -47,6 +48,13 @@ bool Prefill::Run::Chunk::Experts::Group::start_staging() {
             if (!b) { err = "prefill: expert source has no blob"; return false; }
             js.push_back(make_job(*m.src, l, e, b, (size_t) lay.blob_size(l, e)));
         }
+        if (auto* p = mmq_diag::active) {
+            const auto& profile = m.stager->wait_profile;
+            if (!profile.enabled) p->reason |= mmq_diag::no_profile;
+            p->jobs = js.size();
+            p->gen = uint32_t(m.stager->gen + 1u);
+            p->fallback0 = profile.producer[(size_t) StagerProducerKind::Pread].fallback.load(std::memory_order_relaxed);
+        }
         if (const cudaError_t e = m.stager->start(std::move(js)); e != cudaSuccess) {
             err = std::string("prefill: expert host staging start: ") + cudaGetErrorString(e);
             return false;
@@ -87,11 +95,52 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
         size_t staged = 0;
         // staged this far ahead, a slot is copied into again only after the group that read it
         const size_t lookahead = STAGE - MMQ_GROUP - 1;
+        static_assert(STAGE == 2 * MMQ_GROUP && MMQ_GROUP == mmq_diag::width);
+        auto* const part = mmq_diag::active;
+        std::optional<mmq_diag::Meter> meter;
+        const auto snap = [&]() noexcept {
+            const auto& st = *m.stager;
+            const auto& r = st.wait_profile.stats[(size_t) StagerWaitKind::Ready];
+            return mmq_diag::Snap{st.head.load(std::memory_order_acquire),
+                                  (mmq_diag::U) st.issued.load(std::memory_order_acquire),
+                                  r.count.load(std::memory_order_relaxed), r.wall_ns.load(std::memory_order_relaxed)};
+        };
+        if (part && !part->reason) {
+            if (!in_place || mx8_l || mmq_gt != GGML_TYPE_IQ3_XXS || mmq_ut != GGML_TYPE_IQ3_XXS ||
+                mmq_dt != GGML_TYPE_IQ4_NL || chunk.expert_steps || m.tp_sync || ppc || m.ring_peer ||
+                m.remote_res || !order_peer.empty() || rows_cpu || n_cpu || cpu_fut.valid() || rows_local != T * K ||
+                !first_stage || LB != 0 || LE != g.n_layers || chunk.c_lb != LB || chunk.c_le != LE || ss.kv_disk) {
+                part->reason |= mmq_diag::unsupported;
+            } else if (part->jobs) {
+                const mmq_diag::Meter start{snap(), part->jobs};
+                if (!start.fresh(part->gen) ||
+                    m.stager->jobs.size() != part->jobs || m.stager->kRing <= 0 ||
+                    m.stager->pinned.size() != (size_t) m.stager->kRing)
+                    part->reason |= mmq_diag::inconsistent;
+                else
+                    meter.emplace(start);
+            }
+        }
+        const auto before_compute = [&](size_t j) noexcept {
+            if (meter && ((j + 1) % MMQ_GROUP == 0 || j + 1 == order.size())) {
+                meter->sample(snap(), false);
+                meter->close(StagerWaitProfile::wall_now());
+            }
+        };
         for (size_t j = 0; j < order.size(); ++j) {
+            if (meter && j % MMQ_GROUP == 0) meter->open(StagerWaitProfile::wall_now());
             while (staged < order.size() && staged <= j + lookahead) {
                 if (!stage_one(staged)) return false;
+                if (meter) {
+                    const int job = job_of[staged];
+                    const auto& st = *m.stager;
+                    const bool file = job >= 0 && (size_t) job < st.jobs.size() && st.jobs[job].fd >= 0;
+                    if (job >= 0 && stage_of[staged] >= STAGE) meter->valid = false;
+                    meter->staged(job, stage_of[staged], file && st.pinned[job % st.kRing]);
+                }
                 ++staged;
             }
+            if (meter && j % MMQ_GROUP == 0) meter->sample(snap(), true);
             const int32_t e = order[j];
             if (stage_of[j] < 0) {
                 ++owner.stats_.experts_resident;
@@ -99,11 +148,23 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                 // no slot and no peer: null, which compute() refuses (not a call through a null ring_peer)
                 const uint8_t* bd = rs >= 0 && m.cache ? m.cache->device_slot(rs)
                                     : m.ring_peer      ? m.ring_peer->slot_ptr(l, e) : nullptr;
+                before_compute(j);
                 if (!compute(j, bd, -1)) return false;
             } else {
                 if (!experts.chunk.wait_copy(stage_of[j])) return false;
+                before_compute(j);
                 if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j])) return false;
             }
+        }
+        if (meter) {
+            const auto& p = m.stager->wait_profile.producer[(size_t) StagerProducerKind::Pread];
+            if (m.stager->status(&a_stop) != cudaSuccess) part->reason |= mmq_diag::incomplete;
+            meter->accept(*part, order.size(), p.fallback.load(std::memory_order_relaxed));
+        } else if (part && !part->reason) {
+            // An empty start leaves the previous generation intact.
+            if (stage_next || std::any_of(stage_of.begin(), stage_of.end(), [](int s) { return s >= 0; }))
+                ++part->mixed;
+            else ++part->empty;
         }
     } else {
         // the streamed walk: this layer's entries [k, kend) in id order; an entry the routing did not

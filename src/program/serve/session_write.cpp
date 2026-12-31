@@ -486,6 +486,9 @@ bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, co
     ckd_finish();   // the save before this one lands first; one that failed has left the chain
     if (touch_check(to, source)) return true;
     const std::vector<int32_t> ids(prompt.begin(), prompt.begin() + to);
+    // Allocate the chain entry before a deferred DMA can reference the local checkpoint.
+    static_assert(std::is_nothrow_move_constructible_v<ConvCheckpoint>);
+    checks.reserve(checks.size() + 1);
     ConvCheckpoint c;
     if (!capture_check(session(), to, source, ids.data(), imgs_below(req_imgs, to), c)) {
         if (!state_refused) return false;
@@ -501,9 +504,9 @@ bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, co
 basalt::model::Result SessionRuntime::save_running_now(basalt::core::CheckpointBytes& to, int64_t pos) {
     basalt::core::RunningState rs;
     if (const basalt::model::Result r = session().running_state(pos, true, rs); !r.ok()) return r;
-    to.resize(rs.bytes());
-    std::memcpy(to.data(), rs.head.data(), rs.head.size());
     std::string e;
+    if (!resize_checkpoint(to, rs.bytes(), e)) return {basalt::model::Status::Refused, e};
+    std::memcpy(to.data(), rs.head.data(), rs.head.size());
     if (!basalt::core::running_copy_out(rs, to.data(), e)) return {basalt::model::Status::Error, e};
     return {};
 }

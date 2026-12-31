@@ -152,8 +152,14 @@ void Engine::apply_pending(bool wait, bool exchanges) {
     }
     if (pending.empty()) return;
     if (wait) {
-        if (!sync_event(adapt_ev, "adaptive tier sync")) return;
-    } else if (cudaEventQuery(adapt_ev) != cudaSuccess) return;
+        if (!adapt_ok(sync_event(adapt_ev, "adaptive tier sync"), "pending swap sync")) return;
+    } else {
+        const auto status = cudaEventQuery(adapt_ev);
+        if (status != cudaSuccess) {
+            adapt_ok(status == cudaErrorNotReady, "pending swap event query");
+            return;
+        }
+    }
     for (auto& st : stages)
         if (st->adapt_live) {
             const basalt::core::OnDevice on(st->dev);
@@ -319,19 +325,28 @@ bool Engine::adapt() {
     return true;
 }
 
-void Engine::xq_settle() {
-    if (!xq_unsettled) return;
-    (void) sync_event(adapt_ev, "adaptive settle sync");
+bool Engine::adapt_ok(bool ok, const char* what) const {
+    if (!ok && strict_disk_adapt()) {
+        basalt::log::error("basalt serve", "disk pooled VMM: %s; stopping before uncertain expert ownership", what);
+        basalt::platform::hard_exit(1);
+    }
+    return ok;
+}
+
+bool Engine::xq_settle() {
+    if (!xq_unsettled) return true;
+    if (!adapt_ok(sync_event(adapt_ev, "adaptive settle sync"), "adaptive settle")) return false;
     for (const auto& [l, e] : xq_spare_released) src.spare_release(l, e);
     xq_spare_released.clear();
     for (const auto& [l, e] : xq_released) srcp->release(l, e);
     xq_released.clear();
     res_upload();
     xq_unsettled = false;
+    return true;
 }
 
 bool Engine::xq_round() {
-    xq_settle();
+    if (!xq_settle()) return false;
     const bool timing = basalt::core::diagnostics().decode_timing;
     // The base share goes first, then the peer, then the extra swaps of a saturated round.
     const size_t base = (size_t) o.adapt_swaps;
@@ -391,6 +406,7 @@ bool Engine::xq_round() {
                                 cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
                 basalt::log::error("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
                              (int) s.lout, (int) slot, cudaGetErrorString(cudaGetLastError()));
+                adapt_ok(false, "eviction copy");
                 (void) cudaStreamSynchronize(adapt_stream);
                 src.spare_return(s.lout, off);
                 return false;
@@ -404,7 +420,7 @@ bool Engine::xq_round() {
     };
     auto rollback_xq = [&]() {
         if (xq.empty()) return;
-        (void) cudaStreamSynchronize(adapt_stream);
+        adapt_ok(cudaStreamSynchronize(adapt_stream) == cudaSuccess, "eviction rollback sync");
         for (const XSwap& x : xq)
             if (x.xchg) src.spare_return(x.lout, x.off);
         xq.clear();
@@ -449,6 +465,7 @@ bool Engine::xq_round() {
                           (long long) n_nomargin);
     if (!xq.empty()) {
         if (!record_event(adapt_ev, adapt_stream, 0, "adaptive tier event record")) {
+            adapt_ok(false, "eviction event record");
             rollback_xq();
             return false;
         }
@@ -464,13 +481,14 @@ bool Engine::xq_advance(bool wait) {
     ba_join();   // the round's copies may still be queuing on the worker; this step reads and clears what they write
     if (xq_stage == 2) ver.flush_post_launch();
     const bool nowait = xq_stage == 2 && xq_words && !wait && !xq_word_failed;
-    if (!nowait && !sync_event(adapt_ev, "adaptive advance sync")) return false;
+    if (!nowait && !adapt_ok(sync_event(adapt_ev, "adaptive advance sync"), "adaptive advance")) return false;
     if (xq_stage == 1) {
         const bool timing = basalt::core::diagnostics().decode_timing;
         // A failure after the eviction landings below must drop the round: re-entering stage 1 would
         // land them twice.  The victims are already non-resident and the incoming experts were never
         // marked resident, so dropping the bookkeeping leaves the CPU computing the incoming experts.
         auto drop_round = [&]() {
+            adapt_ok(false, "adaptive round failed");
             xq.clear();
             xq_stage = 0;
             return false;
@@ -481,6 +499,7 @@ bool Engine::xq_advance(bool wait) {
             // victim is in RAM then, and the place taken for it goes back
             if (x.xchg && src.has_resident(x.lout, x.out)) src.spare_return(x.lout, x.off);
             else if (x.xchg && !src.spare_land(x.lout, x.out, x.off)) {
+                adapt_ok(false, "eviction landing");
                 basalt::log::error("basalt serve", "an evicted expert has no RAM place (layer %d, expert %d)",
                              (int) x.lout, (int) x.out);
                 for (size_t j = i; j < xq.size(); ++j)
@@ -492,9 +511,12 @@ bool Engine::xq_advance(bool wait) {
         }
         {   // the residency uploads go ahead of the incoming copies in the copy queue
             std::string perr;
-            if (!ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
+            if (!ver.dm_presync(perr)) {
+                adapt_ok(false, "adaptive residency presync");
+                basalt::log::warn("basalt serve", "%s", perr.c_str());
+            }
             res_upload();
-            ver.dm_fence(adapt_stream);
+            adapt_ok(ver.dm_fence(adapt_stream), "adaptive residency fence");
         }
         bool deferred = false, p2p = false;
         for (const XSwap& x : xq) {   // stream order keeps each behind its slot's eviction copy
@@ -583,6 +605,9 @@ bool Engine::xq_advance(bool wait) {
         xq_stage = 2;
         return true;
     }
+    if (strict_disk_adapt() && (nowait || xq_word_failed || xq_copy_ok.size() != xq.size() ||
+        std::any_of(xq_copy_ok.begin(), xq_copy_ok.end(), [](uint8_t ok) { return ok == 0; })))
+        adapt_ok(false, "incoming expert copy or event");
     // with the landed words the incoming experts are resident from the next window on while their copies land:
     // its gate/up launches wait for them, and what needs them done waits in xq_settle
     if (nowait && std::any_of(xq.begin(), xq.end(), [](const XSwap& x) { return x.p2p; }))
@@ -626,8 +651,7 @@ bool Engine::xq_advance(bool wait) {
 bool Engine::xq_drain() {
     while (xq_stage != 0)
         if (!xq_advance(true)) return false;
-    xq_settle();
-    return true;
+    return xq_settle();
 }
 
 int Engine::init_tiers() {

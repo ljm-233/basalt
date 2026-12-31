@@ -63,6 +63,42 @@ int main(int argc, char** argv) {
         return 1;
     }
     int fails = 0, cases = 0;
+    // The disk stage is last. Both K and V have a separately padded 144-byte row per KV head.
+    // This is a layout probe only: the non-null backing marker is never dereferenced.
+    if (mode == "nvfp4") {
+        using basalt::prefill::detail::stage_covers;
+        basalt::core::SessionState ss;
+        basalt::core::QsaState qs;
+        ss.qsa_states = &qs;
+        qs.max_cells = ss.max_cells = 1048576;
+        qs.n_pages = qs.max_cells / 4;
+        qs.kv_mode = 1;
+        qs.kv_q4 = qs.kv_fp4 = true;
+        qs.kv_disk = reinterpret_cast<decltype(qs.kv_disk)>(&ss);
+        constexpr int64_t chunk = 1792;
+        const auto full = Prefill::bytes_needed(g, ss, chunk);
+        const auto plane = [](uint64_t pages) { return (pages * 4 * 2 * 144 + 256 + 255) & ~255ull; };
+        for (int64_t end : {1, 3, 4, 5, 31243, 32968, 32969, 32973, 32768, 1048575, 1048576}) {
+            uint64_t used = 0, cap = 0;
+            const auto need = Prefill::bytes_needed(g, ss, chunk, false, end);
+            const auto saved = 2 * (plane(qs.n_pages) - plane((end + 3) / 4));
+            ++cases;
+            if (need + saved != full || !Prefill::layout_fits(g, ss, chunk, true, &used, &cap, false, end) ||
+                used > cap || !stage_covers(end, end - 1, 1) || stage_covers(end, end - 1, 2)) {
+                std::printf("  FAIL disk stage at %lld\n", (long long) end);
+                ++fails;
+            }
+        }
+        if (!stage_covers(0, 31249, 1724) || !stage_covers(32973, 31249, 1724) || stage_covers(1724, 31249, 1724) ||
+            stage_covers(32973, 31249, INT64_MAX) || stage_covers(32973, -1, 1)) ++fails;
+        qs.kv_disk = nullptr;
+        if (Prefill::bytes_needed(g, ss, chunk, false, 32768) != full) ++fails;
+        qs.kv_q4 = qs.kv_fp4 = false;
+        qs.kv_int8 = true;
+        qs.kv_disk = reinterpret_cast<decltype(qs.kv_disk)>(&ss);
+        if (Prefill::bytes_needed(g, ss, chunk, false, 32768) != Prefill::bytes_needed(g, ss, chunk)) ++fails;
+        qs.kv_disk = nullptr;
+    }
     uint64_t worst_headroom = ~0ull;
     for (int pass = 0; pass < 8; ++pass) {
         const int kv_mode = pass % 2;

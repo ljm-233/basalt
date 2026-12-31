@@ -36,20 +36,29 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         bool& ok;
         ~FailDrain() noexcept {
             if (ok) return;
+            // A cancelled layer-major read counts only some layers. Discard the whole prompt
+            // histogram, including prior spans, until the next route_hist_reset.
+            if (run.resident_grouped_active) {
+                run.m.hist_on = false;
+                run.m.hist_tokens = 0;
+            }
             if (run.m.tp_ple != nullptr) {
                 try {
                     run.m.tp_ple->abort();
                 } catch (...) {}
             }
             Stager* const stager = run.m.stager.get();
-            const bool guarded = stager && stager->guarded_drain();
+            const bool guarded = run.resident_grouped_active || (stager && stager->guarded_drain());
             if (stager) stager->require_copy_stream(run.m.copy);
             const cudaError_t staging_error = stager ? stager->first_error() : cudaSuccess;
             if (staging_error != cudaSuccess) {
                 const char* reason = cudaGetErrorString(staging_error);
-                if (run.err.empty()) {
+                if (run.err.empty() || (run.resident_grouped_active && run.err == "cancelled")) {
                     try { run.err = std::string("prefill: expert host staging: ") + reason; }
-                    catch (...) { basalt::log::error("basalt prefill", "expert host staging: %s", reason); }
+                    catch (...) {
+                        basalt::log::error("basalt prefill", "expert host staging: %s", reason);
+                        if (run.resident_grouped_active) core::end_engine(1);
+                    }
                 } else if (run.err.find(reason) == std::string::npos) {
                     // Retain an earlier cancellation/error, but do not lose a worker's actual CUDA error.
                     basalt::log::error("basalt prefill", "expert host staging: %s", reason);
@@ -86,8 +95,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (run.m.dq_s != nullptr) drain(run.m.dq_s);
             if (const cudaError_t last = cudaGetLastError(); last != cudaSuccess) {
                 try {
-                    if (run.err.empty()) run.err = std::string("prefill: ") + cudaGetErrorString(last);
-                } catch (...) {}
+                    if (run.err.empty() || (run.resident_grouped_active && run.err == "cancelled"))
+                        run.err = std::string("prefill: ") + cudaGetErrorString(last);
+                } catch (...) { if (run.resident_grouped_active) core::end_engine(1); }
             }
         }
     } fail_drain{run, ok};
@@ -102,6 +112,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 }
 
 bool Prefill::Run::execute() {
+    if (!stage_covers(m.stage_end, pos0, n)) {
+        err = "prefill: absolute prompt range exceeds the borrowed KV stage";
+        return false;
+    }
     // The direct successor's future lives on the Prefill object. Intermediate
     // stages therefore do not drain the complete remaining GPU chain here.
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;

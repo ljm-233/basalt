@@ -212,11 +212,11 @@ size_t checkpoint_parts_bytes(const ConversationStateSizes& z, bool ple, size_t 
 }
 }  // namespace
 
-size_t conversation_checkpoint_bytes(const SessionState& ss, const ModelGeometry& g) {
+size_t conversation_checkpoint_bytes(const SessionState& ss, const ModelGeometry& g, bool include_ple) {
     ConversationStateSizes z;
     std::string error;
     if (!conversation_session_sizes(g, ss, z, error)) return 0;
-    return checkpoint_parts_bytes(z, ss.ple_hist != nullptr, owned_qsa(ss));
+    return checkpoint_parts_bytes(z, include_ple && ss.ple_hist != nullptr, owned_qsa(ss));
 }
 
 size_t conversation_checkpoint_bytes(const ModelGeometry& g, int64_t layer_lo, int64_t layer_hi) {

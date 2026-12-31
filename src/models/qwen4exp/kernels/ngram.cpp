@@ -5,6 +5,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/ram_table.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -696,7 +697,26 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
         std::vector<uint8_t> raw(n * impl_->rb);
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
         if (!impl_->reader.collect(ticket, err, spin)) return false;
-        for (size_t i = 0; i < n; ++i) impl_->decode(rows[i], raw.data() + i * impl_->rb, out + i * impl_->hd);
+        // Whole-chunk Direct dedup removes the outer prefill partitions. Restore only its decode parallelism;
+        // leave split gathers, the pre-existing default path, and the ticket/buffer ownership unchanged.
+        const bool parallel = n_tokens >= 4096 && basalt::core::exp_flag("ple_chunk_dedup") == 1 &&
+                              basalt::core::exp_flag("ple_direct_decode_parallel") == 1;
+        if (parallel) {
+            static std::atomic<bool> announced{false};
+            if (!announced.exchange(true, std::memory_order_relaxed))
+                basalt::log::info("basalt prefill", "PLE Direct whole-chunk parallel decode active");
+            struct Ctx { const Impl* im; const uint32_t* rows; const uint8_t* raw; float* out; size_t n; } ctx{
+                impl_, rows, raw.data(), out, n};
+            constexpr size_t kChunk = 128;
+            gather_pool().run([](const void* p, size_t c) {
+                const Ctx& x = *static_cast<const Ctx*>(p);
+                const size_t i1 = std::min(x.n, (c + 1) * kChunk);
+                for (size_t i = c * kChunk; i < i1; ++i)
+                    x.im->decode(x.rows[i], x.raw + i * x.im->rb, x.out + i * x.im->hd);
+            }, &ctx, (n + kChunk - 1) / kChunk);
+        } else {
+            for (size_t i = 0; i < n; ++i) impl_->decode(rows[i], raw.data() + i * impl_->rb, out + i * impl_->hd);
+        }
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }

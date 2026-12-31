@@ -564,7 +564,9 @@ private:
                     std::vector<Swap>& swaps);
     void rank_ahead();
     bool adapt();
-    void xq_settle();
+    bool strict_disk_adapt() const { return ss.disk_pooled != nullptr && o.adapt_every > 0; }
+    bool adapt_ok(bool ok, const char* what) const;
+    bool xq_settle();
     bool xq_round();
     bool xq_advance(bool wait);
     bool xq_drain();
@@ -764,6 +766,7 @@ private:
     bool slot_kv_usable_all(int b, std::string& e);
     int64_t slot_backed_cells(int b);
     basalt::model::Result ensure_slot_backed(int b, int64_t end_pos);
+    basalt::model::Result ensure_disk_pooled(int b, int64_t end_pos);
     basalt::model::Result privatize_slot(int b, int64_t pos, bool trim_tail = false);
     bool drop_shared_slot(int b, std::string& e);
     basalt::model::Result zero_slot(int b, int64_t keep_cells = -1);

@@ -1,4 +1,5 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/conversation_pool.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "context.hpp"
@@ -61,8 +62,10 @@ int resident_load(Context& context) {
         // buffers whose RAM is held for them
         const uint64_t ram_res = basalt::platform::ram_reserve();
         const uint64_t reserve = basalt::core::plan_reserve(ram_res);
+        // The deferred checkpoint allocation is still held in the RAM budget, not available for experts.
         uint64_t resident_headroom =
-            std::max(o.resident_headroom, reserve) + basalt::core::pin_tracking_bytes(basalt::core::host_plan_bytes());
+            std::max(o.resident_headroom, reserve) + basalt::core::pin_tracking_bytes(basalt::core::host_plan_bytes()) +
+            basalt::core::CheckpointBytes::allocator_type::deferred_bytes();
         // the adaptive swaps' exchange buffers, before the copy reads the free memory
         if (o.adapt_every > 0 && o.adapt_swaps > 0 && !adapt_fast_on &&
             !src.reserve_exchanges(std::min<int64_t>(o.adapt_swaps, 96), err)) {

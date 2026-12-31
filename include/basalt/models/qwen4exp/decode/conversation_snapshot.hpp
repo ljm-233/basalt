@@ -84,13 +84,18 @@ bool conversation_checkpoint_save_layers(ConversationCheckpoint& checkpoint, con
                                          const ModelGeometry& g, int64_t layer_lo, int64_t layer_hi, std::string& error);
 /// The bytes of one checkpoint of this session's carve: what its host parts add up to, and the size of the device buffer
 /// a deferred save snapshots into.
-size_t conversation_checkpoint_bytes(const SessionState& session, const ModelGeometry& g);
+/// `include_ple=false` mirrors the server's non-primary layer-split running-state region list.
+size_t conversation_checkpoint_bytes(const SessionState& session, const ModelGeometry& g, bool include_ple = true);
 /// The same for a session of layers [layer_lo, layer_hi) as session_init carves it (its PLE history included), from the
 /// geometry alone: what a start sizes beside its expert cache and --gpu-plan counts.
 size_t conversation_checkpoint_bytes(const ModelGeometry& g, int64_t layer_lo, int64_t layer_hi);
 /// A server's running state carries a head before these parts: the PLE hash's last tokens and the pictures it names.
 inline constexpr int kRunningMaxImages = 4096;
 inline constexpr size_t kRunningHeadBytes = 3 * sizeof(int32_t) + (size_t) kRunningMaxImages * 4 * sizeof(int32_t);
+/// A whole single-card running-state checkpoint, without rounding away its head or QSA/Ple state.
+inline size_t running_checkpoint_bytes(size_t state) {
+    return state && state <= SIZE_MAX - kRunningHeadBytes ? state + kRunningHeadBytes : 0;
+}
 /// The same save with the host copy off the caller's critical path (basalt/core/checkpoint_transfer.hpp): the checkpoint's
 /// bytes are valid only once the deferral has finished.  Without a deferral buffer it is a plain save.
 bool conversation_checkpoint_save_deferred(CheckpointDeferral& deferral, ConversationCheckpoint& checkpoint,

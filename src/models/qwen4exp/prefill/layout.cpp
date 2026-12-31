@@ -60,12 +60,14 @@ bool fused_ring() {
     return all;
 }
 
-// the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
+// Keep logical page IDs, including the last partial page. Count and carve use the same bound.
 void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
-                basalt::kernels::KvHostPools& st, bool& ok) {
+                basalt::kernels::KvHostPools& st, bool& ok, int64_t end) {
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
     if (q0.kv_mode != 1) return;
-    const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
+    const int64_t pages = end > 0 && end <= q0.max_cells && q0.kv_fp4 && q0.kv_disk
+                              ? 1 + (end - 1) / s.page_size : q0.n_pages;
+    const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
     if (q0.kv_k8v5) {
         st.k_q80 = o.take<uint8_t>(rows * basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim), ok);
         st.v_q51 = o.take<uint8_t>(rows * basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim), ok);
@@ -406,7 +408,7 @@ static size_t output_bytes(size_t T, bool tp) {
     return std::max(rows, group_down_offset(mp) + MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES);
 }
 
-bool Prefill::carve(size_t T, void* alloc) {
+bool Prefill::carve(size_t T, void* alloc, int64_t stage_end) {
     Impl& m = *impl_;
     Alloc& o = *static_cast<Alloc*>(alloc);
     const core::ModelGeometry& g = *m.g;
@@ -558,12 +560,19 @@ bool Prefill::carve(size_t T, void* alloc) {
     }
     m.ple_emb = o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) basalt::kernels::ple_hc_dim(), ok);
-    take_stage(o, ss, s, m.stage, ok);
+    take_stage(o, ss, s, m.stage, ok, stage_end);
+    if (ok) m.stage_end = stage_end;
     m.T = (int64_t) T;
     return ok;
 }
 
 bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err) {
+    return relayout(chunk, borrow, borrow_bytes, err, 0);
+}
+
+int64_t Prefill::stage_end() const { return impl_->stage_end; }
+
+bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t stage_end) {
     Impl& m = *impl_;
     if (m.stager) m.stager->require_no_dma("relayout with an unconfirmed host staging copy");
     if (!m.borrowed || borrow == nullptr || chunk <= 0 || chunk > m.T_max) {
@@ -584,7 +593,7 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     void* ws = o.take<uint8_t>(GEMM_WS, ok);
     if (ok) m.gemm.rebind(gs, GEMM_SCRATCH, ws, GEMM_WS);
-    if (!ok || !carve((size_t) chunk, &o)) {
+    if (!ok || !carve((size_t) chunk, &o, stage_end)) {
         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;
     }
@@ -615,6 +624,11 @@ namespace { constexpr uint64_t kSizingSlack = 8u << 20; }   // alignment slack o
 
 uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                bool tp) {
+    return bytes_needed(g, ss, chunk, tp, 0);
+}
+
+uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                               bool tp, int64_t stage_end) {
     // the same allocation sequence as `init`, counted
     sync_dims(g);
     const size_t T = (size_t) chunk;
@@ -660,12 +674,17 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     f(T * N);
     f((size_t) basalt::kernels::ple_hc_dim());
     basalt::kernels::KvHostPools stage;
-    take_stage(o, ss, s, stage, ok);
+    take_stage(o, ss, s, stage, ok, stage_end);
     return o.used + kSizingSlack;
 }
 
 bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
                           uint64_t* used, uint64_t* capacity, bool tp) {
+    return layout_fits(g, ss, chunk, with_source, used, capacity, tp, 0);
+}
+
+bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
+                          uint64_t* used, uint64_t* capacity, bool tp, int64_t stage_end) {
     sync_dims(g);
     kernels::TpSync sync;
     Prefill p;
@@ -674,7 +693,7 @@ bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, 
     m.g = &g;
     m.ss = &ss;
     m.src = with_source ? reinterpret_cast<core::ExpertSource*>(alignof(std::max_align_t)) : nullptr;   // only tested for null
-    const uint64_t cap = bytes_needed(g, ss, chunk, tp) - kSizingSlack;   // the layout must fit the count itself
+    const uint64_t cap = bytes_needed(g, ss, chunk, tp, stage_end) - kSizingSlack;   // the layout must fit the count itself
     bool ok = true;
     Alloc o;
     o.base = reinterpret_cast<uint8_t*>(uint64_t{1} << 20);   // never dereferenced
@@ -682,7 +701,7 @@ bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, 
     o.owned = &m.owned;
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
-    ok = p.carve((size_t) chunk, &o) && ok;
+    ok = p.carve((size_t) chunk, &o, stage_end) && ok;
     // the hc read that ends a MoE half sums the combine's inputs while it writes the row scales and the normed rows'
     // image: those must not alias them
     const size_t T = (size_t) chunk;

@@ -104,12 +104,7 @@ bool route_tally_read(int64_t n, std::vector<uint32_t>& out) {
 
 
 Verifier::~Verifier() {
-    const Verifier* self = this;
-    g_diag_verifier.compare_exchange_strong(self, nullptr);
-    for (auto& slot : g_live) {
-        Verifier* me = this;
-        slot.compare_exchange_strong(me, nullptr);
-    }
+    unregister_live_verifier(this);
     ple_async_stop();
     const OnDevice on_device(device_);
     if (cs_) cudaStreamSynchronize(cs_);
@@ -351,13 +346,7 @@ void Verifier::prepare_device() {
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err, int max_seg, int max_solo, Dflash2Drafter* drafter) {
-    g_diag_verifier.store(this);
-    diag_verify_fn().store(&diag_active_verifier);
-    for (auto& slot : g_live) {
-        Verifier* none = nullptr;
-        if (slot.load() == this || slot.compare_exchange_strong(none, this)) break;
-    }
-    release_gpu_fn().store(&release_live_verifiers);
+    unregister_live_verifier(this);
     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
     prepare_device();
     wt_ = &wt;
@@ -629,6 +618,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                  (double) arena_b / 1048576.0,
                  tp_sync_ != nullptr ? (tp_rank_ == 0 ? " (TP=2 rank 0: zero-doorbell graph)" : " (TP=2 rank 1: zero-doorbell graph)")
                                      : (all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : ""));
+    if (!register_live_verifier(this)) { err = "verify: live registry capacity exhausted"; return false; }
+    diag_verify_fn().store(&diag_active_verifier);
+    release_gpu_fn().store(&release_live_verifiers);
     return true;
 }
 

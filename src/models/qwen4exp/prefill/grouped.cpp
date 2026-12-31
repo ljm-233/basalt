@@ -1,7 +1,11 @@
 #include "grouped_plan.hpp"
+#include "resident_text_scope.hpp"
+#include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "run.hpp"
 #include "basalt/adapter/bank.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/core/expert_source.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
@@ -10,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/platform/system.hpp"
 #include <algorithm>
 #include <atomic>
@@ -349,6 +354,7 @@ struct RbPingPong {
     bool failed = false;
     bool tap_copy_failed = false; // written by the worker, read only after join
     GroupedDrain* grouped_drain = nullptr;
+    std::string* resident_error = nullptr;
     std::string err_msg;
     std::thread worker;
 
@@ -482,6 +488,8 @@ struct RbPingPong {
                 if (pending > 0) --pending;
             }
             cv.notify_all();
+            // A failed resident worker has no further valid work; its owner joins and proves the drains.
+            if (!ok && resident_error) return;
         }
     }
 
@@ -496,6 +504,12 @@ struct RbPingPong {
         if (had_pending && prefaulter != nullptr) prefaulter->abort();
         cv.notify_all();
         if (worker.joinable()) worker.join();
+        // A concurrent STOP must not hide an actual Rb worker failure.
+        if (resident_error && failed && err_msg != "cancelled" &&
+            (resident_error->empty() || *resident_error == "cancelled")) {
+            try { *resident_error = err_msg; }
+            catch (...) { grouped_drain->stop("cannot preserve grouped Rb failure"); }
+        }
         const core::OnDevice od(device);
         const bool guarded = grouped_drain && grouped_drain->guarded();
         if (had_pending && (compute_stream != nullptr || guarded)) {
@@ -535,8 +549,12 @@ struct RbPingPong {
 
 bool Prefill::Run::execute_grouped(bool& handled) {
     handled = false;
+    const bool resident_requested = core::exp_flag("resident_grouped") == 1;
     auto skip = [&](const char* reason) {
-        if (ss.kv_disk && n > chunk_len(0))
+        if (resident_requested && n > chunk_len(0))
+            basalt::log::info("basalt prefill", "resident grouping off: resident_grouped=0 tokens=%lld chunk=%lld gate=%s (not planned)",
+                              (long long) n, (long long) m.T, reason);
+        else if (ss.kv_disk && n > chunk_len(0))
             basalt::log::info("basalt prefill", "disk grouping off: disk_grouped=0 tokens=%lld chunk=%lld gate=%s (not planned)",
                               (long long) n, (long long) m.T, reason);
         return true;
@@ -548,7 +566,26 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     if (m.tp_sync != nullptr) return skip("tensor_parallel");
     if (g.n_qsa_layers() <= 0 || ss.qsa_states == nullptr) return skip("no_qsa");
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
-    if (q0.kv_mode != 1) return skip("not_streaming");
+    const bool resident_mode = resident_requested && q0.kv_mode == 0;
+    const bool streaming_mode = q0.kv_mode == 1;
+    if (!resident_mode && !streaming_mode) return skip("not_streaming_or_resident");
+    if (resident_mode) {
+        if (m.tp_sync != nullptr || m.pp || m.ring_peer != nullptr || m.remote_res != nullptr || m.remote_dev >= 0)
+            return skip("multi_gpu");
+        if (owner.adapter_ >= 0 || !owner.df_layers_.empty() || owner.df_taps_ != nullptr)
+            return skip("adapter_or_drafter");
+        if (owner.embd_rows != nullptr || !resident_text_allowed(&owner, basalt::kernels::mrope_table() != nullptr))
+            return skip("vision_or_nontext");
+        if (LB != 0 || LE != g.n_layers || g.n_layers != 40)
+            return skip("resident_layer_range");
+        if (!q0.kv_fp4 || q0.kv_int8 || q0.kv_hybrid || q0.kv_k8v5 || q0.kv_disk != nullptr)
+            return skip("not_resident_nvfp4");
+        for (int64_t ord = 0; ord < g.n_qsa_layers(); ++ord) {
+            const core::QsaState& st = ss.qsa_states[ord];
+            if (st.kv_mode != 0 || !st.kv_fp4 || st.kv_int8 || st.kv_hybrid || st.kv_k8v5 || st.kv_disk != nullptr)
+                return skip("resident_mixed_qsa");
+        }
+    }
     if (n <= chunk_len(0)) return true;
 
     std::vector<int64_t> chunk_c0;
@@ -558,6 +595,8 @@ bool Prefill::Run::execute_grouped(bool& handled) {
         chunk_lens.push_back(chunk_len(c0));
     }
     if (chunk_lens.size() < 2) return true;
+    if (resident_mode && !resident_grouped_chunk_shape(chunk_lens))
+        return skip("resident_chunk_shape");
 
     // Count total QSA layers in [LB, LE).
     int64_t total_qsa = 0;
@@ -567,6 +606,10 @@ bool Prefill::Run::execute_grouped(bool& handled) {
 
     const int fmt = core::qsa_kv_format(q0);
     const bool disk_kv = q0.kv_disk != nullptr;
+    const bool disk_fp4 = disk_kv && fmt == basalt::kernels::kKvQ4;
+    const int64_t cap = disk_fp4 ? (int64_t) core::exp_flag("disk_group_qsa_cap") : 0;
+    const bool trace_io = disk_fp4 && core::exp_flag("disk_group_io") == 1;
+    const bool stage_reuse_requested = core::exp_flag("grouped_fused_stage_reuse") == 1;
 
     // Optionally spend spare post-reserve VRAM (never touching expert-cache slots) on temporary per-layer staging pools
     // sized only to this prompt's blocks. Fewer groups mean proportionally less host Rb traffic; when all QSA layers fit
@@ -576,15 +619,18 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     temp_slab.grouped_drain = &grouped_drain;
     if (disk_kv && total_qsa > 1) {
         const int64_t prompt_pages = std::min<int64_t>(q0.n_pages, (pos0 + n + s.page_size - 1) / s.page_size);
-        if (!temp_slab.allocate(m.device, m.cs, m.history_copy, ss.kv_disk, q0, s, prompt_pages, total_qsa - 1,
+        const int64_t max_extra = disk_group_extra_limit(total_qsa, cap);
+        if (!temp_slab.allocate(m.device, m.cs, m.history_copy, ss.kv_disk, q0, s, prompt_pages, max_extra,
                                 owner.stage_reserve_bytes, err)) {
             handled = true;
             return false;
         }
     }
-    const int64_t qsa_per_group = 1 + (int64_t) temp_slab.pools.size();
+    const int64_t qsa_per_group = resident_mode ? kResidentGroupedQsaPerGroup
+                                                : 1 + (int64_t) temp_slab.pools.size();
     const std::vector<LayerGroup> groups = build_layer_groups(LB, LE, g.qsa_interval, qsa_per_group);
     if (groups.empty()) return skip("no_groups");
+    if (resident_mode && groups.size() != 5) return skip("resident_group_count");
 
     // Identify drafter tap slots populated in groups before the final group so they can be preserved per chunk.
     std::vector<int64_t> tap_group;
@@ -609,7 +655,8 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     const uint64_t rb_row_bytes = (uint64_t) D * sizeof(uint16_t);
 
     const uint64_t avail_mib = basalt::platform::process_memory().avail_mib;
-    uint64_t budget = grouped_host_budget_bytes(avail_mib);
+    uint64_t budget = resident_mode ? resident_grouped_host_budget_bytes(avail_mib)
+                                    : grouped_host_budget_bytes(avail_mib);
 
     GroupedPlanInput pin;
     pin.chunk_lens = chunk_lens;
@@ -626,7 +673,17 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     pin.qsa_interval = g.qsa_interval;
     pin.host_budget_bytes = budget;
 
-    GroupedPlan plan = plan_layer_grouped(pin);
+    const bool reverse_requested = disk_fp4 && core::exp_flag("disk_reverse_windows") == 1 &&
+        pos0 == 0 && LB == 0 && LE == g.n_layers && g.n_layers == 40 &&
+        m.tp_sync == nullptr && !m.pp && m.ring_peer == nullptr && m.remote_res == nullptr && m.remote_dev < 0 &&
+        owner.adapter_ < 0 && owner.df_layers_.empty() && owner.df_taps_ == nullptr && owner.embd_rows == nullptr;
+    bool reverse_selected = false;
+    auto choose_plan = [&] {
+        auto result = resident_mode ? plan_resident_grouped(pin) : plan_layer_grouped(pin);
+        reverse_selected = reverse_requested && prefer_reverse_disk_windows(pin, result);
+        return result;
+    };
+    GroupedPlan plan = choose_plan();
     HostBuf host_rb;
     HostBuf host_taps;
     GroupedDrainOnExit drain_on_exit{grouped_drain};
@@ -642,15 +699,29 @@ bool Prefill::Run::execute_grouped(bool& handled) {
         return plan.max_win_chunks == 1 ? "singleton_windows" : "chunk_over_budget";
     };
     auto report = [&](const char* reason, const char* overlap) {
-        if (!disk_kv) return;
+        if (!disk_kv && !resident_mode) return;
         const bool enabled = reason == nullptr;
         const auto emit = !enabled && host_failures ? basalt::log::warn : basalt::log::info;
+        if (resident_mode) {
+            emit("basalt prefill",
+                 "%s: %lld tokens in %zu chunks, %zu super-window(s), %zu group(s) "
+                 "(%lld QSA/group, %.1f MiB host Rb, %.1f MiB temp VRAM stage) "
+                 "resident_grouped=%d reason=%s chunk=%lld max_win_chunks=%zu avail_mib=%llu "
+                 "host_budget_mib=%llu host_failures=%d refused=%s rb_overlap=%s",
+                 enabled ? "resident layer-grouped prefill" : "resident grouping off", (long long) n,
+                 chunk_lens.size(), plan.windows.size(), groups.size(), (long long) qsa_per_group,
+                 (double) (host_rb.bytes + host_taps.bytes) / 1048576.0, (double) temp_slab.bytes / 1048576.0,
+                 (int) enabled, enabled ? "selected" : reason, (long long) m.T, plan.max_win_chunks,
+                 (unsigned long long) avail_mib, (unsigned long long) (initial_budget >> 20),
+                 host_failures, refused, overlap);
+            return;
+        }
         emit("basalt prefill",
              "%s: %lld tokens in %zu chunks, %zu super-window(s), %zu group(s) "
              "(%lld QSA/group, %.1f MiB host Rb, %.1f MiB temp VRAM stage) "
              "disk_grouped=%d reason=%s chunk=%lld max_win_chunks=%zu avail_mib=%llu "
              "host_budget_mib=%llu plan_budget_mib=%.3f est_kv_saved_ms=%.3f est_rb_ms=%.3f "
-             "host_failures=%d refused=%s stage_budget_mib=%.1f stage_oom=%d rb_overlap=%s",
+             "host_failures=%d refused=%s stage_budget_mib=%.1f stage_oom=%d rb_overlap=%s disk_reverse=%d",
              enabled ? "layer-grouped prefill" : "disk grouping off", (long long) n, chunk_lens.size(),
              plan.windows.size(), groups.size(), (long long) qsa_per_group,
              (double) (host_rb.bytes + host_taps.bytes) / 1048576.0, (double) temp_slab.bytes / 1048576.0,
@@ -658,7 +729,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
              (unsigned long long) avail_mib, (unsigned long long) (initial_budget >> 20),
              (double) pin.host_budget_bytes / 1048576.0,
              plan.windows.empty() ? -1.0 : plan.est_kv_saved_ms, plan.windows.empty() ? -1.0 : plan.est_rb_ms,
-             host_failures, refused, (double) temp_slab.stage_budget / 1048576.0, temp_slab.allocation_failures, overlap);
+             host_failures, refused, (double) temp_slab.stage_budget / 1048576.0, temp_slab.allocation_failures, overlap, (int) (enabled && reverse_selected));
     };
     if (!plan.use_grouped) {
         report(rejection(), "n/a");
@@ -676,12 +747,12 @@ bool Prefill::Run::execute_grouped(bool& handled) {
             host_taps.reset();
             budget /= 2;
             if (budget < 2 * (size_t) m.T * rb_row_bytes + 2 * tap_bytes_per_chunk) {
-                if (disk_kv) report("allocation_retry_below_floor", "n/a");
+                if (disk_kv || resident_mode) report("allocation_retry_below_floor", "n/a");
                 else basalt::log::warn("basalt prefill", "layer-grouped prefill: host RAM allocation refused; using chunk-major");
                 return true;
             }
             pin.host_budget_bytes = budget;
-            plan = plan_layer_grouped(pin);
+            plan = choose_plan();
             if (!plan.use_grouped || plan.windows.empty()) {
                 report(rejection(), "n/a");
                 return true;
@@ -732,17 +803,25 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     const bool pp_ready = groups.size() > 1 && ping_pong.init(m.device, m.cs, rb_base, rb_upper, &prefaulter, err);
     // Don't cache a teardown proof on the no-work partial-init fallback.
     ping_pong.grouped_drain = &grouped_drain;
-    if (disk_kv) report(nullptr, groups.size() == 1 ? "n/a" : pp_ready ? "ready" : err.c_str());
+    if (disk_kv || resident_mode) report(nullptr, groups.size() == 1 ? "n/a" : pp_ready ? "ready" : err.c_str());
     if (!pp_ready) err.clear();
 
-    // Build reusable stage-pool vector [m.stage, temp_slab.pools[0], ...].
+    // Build reusable stage-pool vector [m.stage, temp_slab.pools[0], ...]. Resident KV has no grouped KV stage.
     std::vector<basalt::kernels::KvHostPools> stage_slots;
-    stage_slots.reserve((size_t) qsa_per_group);
-    stage_slots.push_back(m.stage);
-    for (const auto& sp : temp_slab.pools) stage_slots.push_back(sp);
+    if (!resident_mode) {
+        stage_slots.reserve((size_t) qsa_per_group);
+        stage_slots.push_back(m.stage);
+        for (const auto& sp : temp_slab.pools) stage_slots.push_back(sp);
+    }
 
     handled = true;
-    if (!disk_kv) {
+    if (resident_mode) {
+        resident_grouped_active = true;
+        // Rb owns DMA independently of the expert Stager. Arm before issuing any Rb work.
+        grouped_drain.finishing_guard = true;
+        ping_pong.resident_error = &err;
+    }
+    if (!disk_kv && !resident_mode) {
         basalt::log::info("basalt prefill",
                           "layer-grouped prefill: %lld tokens in %zu chunks, %zu super-window(s), %zu group(s) "
                           "(%lld QSA/group, %.1f MiB host Rb, %.1f MiB temp VRAM stage)",
@@ -750,6 +829,20 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                           (double) (host_rb.bytes + host_taps.bytes) / 1048576.0,
                           (double) temp_slab.bytes / 1048576.0);
     }
+
+    // Logical counters only. Sample at existing group boundaries, without synchronizing extra work.
+    const auto* file = trace_io ? dynamic_cast<const core::FileExpertSource*>(m.src) : nullptr;
+    struct GroupIo {
+        basalt::kernels::KvDiskCounters kv;
+        PrefillStats stats;
+        uint64_t ple, file_bytes;
+        int64_t reads, file_reads, ram_reads;
+    };
+    const auto snapshot = [&]() -> GroupIo {
+        return {q0.kv_disk->counters(), owner.stats(), ss.ple.table ? ss.ple.table->bytes_read() : 0,
+                file ? file->file_read_bytes() : 0, file ? file->reads() : 0,
+                file ? file->file_reads() : 0, file ? file->ram_reads() : 0};
+    };
 
     for (const SuperWindow& win : plan.windows) {
         const size_t w_chunks = win.chunk_end - win.chunk_begin;
@@ -794,6 +887,20 @@ bool Prefill::Run::execute_grouped(bool& handled) {
             const bool is_last = (gi + 1 == groups.size());
             if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
 
+            // Stack-local to this (super-window, layer-group). It is never carried across a group or window.
+            FusedStageReuse stage_reuse;
+            bool stage_reuse_group = false;
+            if (stage_reuse_requested && streaming_mode && disk_fp4 && q0.kv_fp4 && q0.kv_mode == 1 &&
+                !q0.kv_int8 && !q0.kv_hybrid && !q0.kv_k8v5 && g.n_layers == 40 && g.n_expert == 256 &&
+                pos0 == 0 && m.ring == FusedStageReuse::kRing && m.T == 4096 && !is_single && w_chunks >= 2 &&
+                dynamic_cast<const core::FileExpertSource*>(m.src) != nullptr) {
+                stage_reuse_group = true;
+            }
+            if (stage_reuse_group)
+                stage_reuse.configure(m.src, &basalt::kernels::cpu::expert_layout(), &g, grp.lb, grp.le, m.ring);
+
+            const GroupIo before = trace_io ? snapshot() : GroupIo{};
+            int hot[3] = {}, sampled[3] = {};
             const int64_t grp_qsa_count = grp.qsa_end - grp.qsa_begin;
             bool grp_has_staged_qsa = false;
             for (int64_t ord = grp.qsa_begin; ord < grp.qsa_end; ++ord) {
@@ -869,6 +976,22 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                 }
                 if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
 
+                // Same two IDs per layer at entry to chunks 0, 1 and last, independent of group width.
+                // Skip GPU/RAM copies. A partial or unknown mapping is not counted as fully hot.
+                if (file && m.host_res && g.n_expert > 0 && (k < 2 || k + 1 == w_chunks)) {
+                    const int slot = k < 2 ? (int) k : 2;
+                    for (int64_t l = grp.lb; l < grp.le; ++l) {
+                        for (int j = 0; j < 2; ++j) {
+                            const int64_t e = (37 * l + 131 * j + 17) % g.n_expert;
+                            if (m.host_res[l * g.n_expert + e] >= 0) continue;
+                            uint64_t bytes = 0;
+                            const bool ready = file->mapped_cache_hot(l, e, bytes);
+                            if (!bytes) continue;
+                            ++sampled[slot];
+                            if (ready) ++hot[slot];
+                        }
+                    }
+                }
                 const size_t ci = win.chunk_begin + k;
                 const int parity = (int) (k & 1);
                 uint16_t* const rb_slot =
@@ -903,13 +1026,16 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                 chunk.grouped = !is_single;
                 chunk.grouped_first = is_first;
                 chunk.grouped_last = is_last;
-                chunk.grouped_stage_live = grp_has_staged_qsa;
+                chunk.grouped_stage_live = resident_grouped_stage_live(resident_mode, grp_has_staged_qsa);
                 chunk.grouped_rb_preloaded = use_pp_both;
                 chunk.grouped_rb_host = rb_slot;
-                chunk.grouped_stages = grp_qsa_count > 0 ? stage_slots.data() : nullptr;
+                chunk.grouped_stages = static_cast<const basalt::kernels::KvHostPools*>(
+                    resident_grouped_stage_ptr(resident_mode, grp_qsa_count,
+                                               grp_qsa_count > 0 ? stage_slots.data() : nullptr));
                 chunk.grouped_qsa_base = grp.qsa_begin;
                 chunk.grouped_qsa_count = grp_qsa_count;
                 chunk.ple_pending = ple_on && is_first;
+                chunk.stage_reuse = stage_reuse_group ? &stage_reuse : nullptr;
 
                 if (!chunk.execute()) return false;
 
@@ -1025,6 +1151,12 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                     if (flow > 0) break;
                 }
             }
+            if (stage_reuse_group) {
+                stage_reuse.invalidate();
+                basalt::log::info("basalt prefill", "grouped_fused_stage_reuse pos=%lld group=%zu active_chunks=%llu hits=%llu upload_saved_B=%llu",
+                    (long long) win_pos0, gi, (unsigned long long) stage_reuse.active_chunks,
+                    (unsigned long long) stage_reuse.hits, (unsigned long long) stage_reuse.upload_bytes_saved);
+            }
 
             owner.df_taps_ = orig_df_taps;
             if (use_pp) {
@@ -1050,6 +1182,31 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                 } else if (m.history_busy) {
                     if (!m.sync_history_copy(err)) return false;
                 }
+            }
+            if (trace_io) {
+                const auto after = snapshot();
+                const auto& a = before.kv;
+                const auto& b = after.kv;
+                basalt::log::info("basalt prefill",
+                    "disk_group_io pos=%lld group=%zu lb=%lld le=%lld chunks=%zu file_src=%d "
+                    "kv_read_B=%llu kv_write_B=%llu disk_reads=%llu disk_writes=%llu read_batches=%llu "
+                    "write_batches=%llu ring=%llu pf_reads=%llu pf_hits=%llu pf_batches=%llu "
+                    "ple_B=%llu file_B=%llu reads=%lld file_reads=%lld ram_reads=%lld "
+                    "streamed=%lld dma=%lld resident=%lld host_ms=%.3f hot0=%d/%d hot1=%d/%d hot_last=%d/%d",
+                    (long long) win_pos0, gi, (long long) grp.lb, (long long) grp.le, w_chunks, int(file != nullptr),
+                    (unsigned long long) (b.bytes_read - a.bytes_read), (unsigned long long) (b.bytes_written - a.bytes_written),
+                    (unsigned long long) (b.disk_reads - a.disk_reads), (unsigned long long) (b.disk_writes - a.disk_writes),
+                    (unsigned long long) (b.read_batches - a.read_batches), (unsigned long long) (b.write_batches - a.write_batches),
+                    (unsigned long long) (b.ring_copies - a.ring_copies), (unsigned long long) (b.prefetch_reads - a.prefetch_reads),
+                    (unsigned long long) (b.prefetch_hits - a.prefetch_hits), (unsigned long long) (b.prefetch_batches - a.prefetch_batches),
+                    (unsigned long long) (after.ple - before.ple), (unsigned long long) (after.file_bytes - before.file_bytes),
+                    (long long) (after.reads - before.reads), (long long) (after.file_reads - before.file_reads),
+                    (long long) (after.ram_reads - before.ram_reads),
+                    (long long) (after.stats.experts_streamed - before.stats.experts_streamed),
+                    (long long) (after.stats.experts_dma - before.stats.experts_dma),
+                    (long long) (after.stats.experts_resident - before.stats.experts_resident),
+                    after.stats.ms_experts_host - before.stats.ms_experts_host,
+                    hot[0], sampled[0], hot[1], sampled[1], hot[2], sampled[2]);
             }
         }
     }

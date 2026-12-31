@@ -165,6 +165,26 @@ int main() {
         small.fill(6);
         check(deferral.finish(err) && loose == want, "bounced bytes are the state at the call");
     }
+    {   // the combined ordinary segments must fit the bounce buffer, including the exact boundary
+        const size_t limit = CheckpointDeferral::kBounceBytes;
+        for (size_t extra : {size_t{0}, size_t{1}}) {
+            Device parts;
+            parts.add(limit / 2);
+            parts.add(limit / 2 + extra);
+            parts.fill(9);
+            const auto want = parts.read();
+            const auto regions = parts.regions();
+            std::vector<uint8_t> first(limit / 2), second(limit / 2 + extra);
+            check(!host_range_pinned(first.data()) && !host_range_pinned(second.data()), "ordinary boundary buffers");
+            check(deferral.save({{first.data(), {regions[0]}}, {second.data(), {regions[1]}}}, work, first.data(), err),
+                  "save at bounce capacity boundary");
+            check((deferral.pending() != nullptr) == (extra == 0), "exact capacity defers; excess uses direct fallback");
+            check(deferral.finish(err) &&
+                  std::equal(first.begin(), first.end(), want.begin()) &&
+                  std::equal(second.begin(), second.end(), want.begin() + (std::ptrdiff_t) first.size()),
+                  "boundary save preserves both segments");
+        }
+    }
     {   // a save larger than the spare is made at once; with no spare at all too
         Device big;
         big.add(total + 4096);
@@ -236,6 +256,31 @@ int main() {
         const size_t b_at = a_at + a_d.bytes();
         check(b_d.read() == std::vector<uint8_t>(host.begin() + (std::ptrdiff_t) b_at, host.end()),
               "copy in restores the fourth card");
+    }
+#if CUDART_VERSION >= 12080
+    {   // None of the direct or deferred paths may query the device of, or enqueue on, a captured stream.
+        cuda_check(cudaStreamBeginCapture(work, cudaStreamCaptureModeRelaxed));
+        CheckpointDeferral none;
+        check(!none.save({}, work, nullptr, err), "capturing stream rejects even zero direct save");
+        check(!deferral.save({{a.data(), d.regions()}}, work, a.data(), err),
+              "capturing stream rejects reserved save before snapshot");
+        check(!deferral.restore({}, work, err), "capturing stream rejects restore");
+        check(!checkpoint_copy_out({}, work, err) && !checkpoint_copy_in({}, work, err),
+              "capturing stream rejects both direct helpers");
+        cudaGraph_t graph = nullptr;
+        cuda_check(cudaStreamEndCapture(work, &graph));
+        if (graph) cuda_check(cudaGraphDestroy(graph));
+        check(deferral.pending() == nullptr, "rejected capture leaves no pending checkpoint");
+    }
+#endif
+    if (n_dev > 1) {
+        int home = -1;
+        cuda_check(cudaGetDevice(&home));
+        cuda_check(cudaSetDevice((home + 1) % n_dev));
+        check(!deferral.save({}, nullptr, nullptr, err), "wrong current device rejects zero fallback");
+        check(!deferral.restore({}, nullptr, err), "wrong current device rejects restore");
+        check(!deferral.reserve(total, err), "wrong current device rejects existing spare");
+        cuda_check(cudaSetDevice(home));
     }
     cudaStreamDestroy(work);
     std::printf("checkpoint_transfer_test: %d checks passed\n", checks);

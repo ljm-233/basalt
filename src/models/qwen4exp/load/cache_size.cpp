@@ -30,6 +30,7 @@ void chain_b_off(Context& context, int dev) {
 
 int cache_size(Context& context) {
     auto& o = *context.o;
+    const int requested_slots = o.expert_cache;
     auto& multi_gpu = *context.multi_gpu;
     auto& err = *context.err;
     auto& g = *context.g;
@@ -308,22 +309,16 @@ int cache_size(Context& context) {
             if (o.prompt_cache > 0) {
                 uint64_t bytes = 0;
                 std::vector<uint64_t> parts;
-                checkpoint_parts(g, ss, stages, bytes, parts);
-                if (tp_on) {
-                    bytes += basalt::core::conversation_checkpoint_bytes(context.tp->ss, g);
-                    basalt::core::ConversationStateSizes z;
-                    std::string ze;
-                    const bool known = basalt::core::conversation_session_sizes(g, context.tp->ss, z, ze);
-                    parts.push_back(known && z.gdn >= basalt::core::CheckpointBytes::allocator_type::kMinBytes
-                                        ? (uint64_t) z.gdn
-                                        : 0);
-                }
-                // the load reserves the solo chain's blocks before the RAM copy plans; the serve start tops the pool up to the
-                // slots' count after it, in running states of its own size (the first card's session with its head, on a
-                // layer split too), and those blocks are mapped too
+                checkpoint_parts(g, ss, stages, tp_on ? &context.tp->ss : nullptr, bytes, parts);
+                // the load reserves the solo chain's whole running-state blocks before the RAM copy plans; the serve
+                // start tops the pool up to the slots' count after it, and those blocks are mapped too
                 const uint64_t limit = (uint64_t) o.checkpoint_pool_mib << 20;
-                pf.checkpoints = checkpoint_blocks(bytes, parts, limit, o.prompt_cache, 0).pinned;
-                pf.checkpoint_topup = checkpoint_topup(pf.checkpoints, lb.checkpoint, limit, o.prompt_cache, o.batch);
+                if (exact_checkpoint_experiment() && (bytes != lb.checkpoint || bytes < basalt::core::CheckpointBytes::allocator_type::kMinBytes ||
+                                                       parts.size() != 1 || parts[0] != bytes))
+                    return fatal_start_error("exact checkpoint pool: geometry and live reservation sizes differ");
+                const CheckpointBlocks cb = checkpoint_blocks(bytes, parts, limit, o.prompt_cache, 0);
+                pf.checkpoints = cb.pinned;
+                pf.checkpoint_topup = checkpoint_topup(parts, cb.keep, bytes, limit, o.prompt_cache, o.batch);
             }
             const PinBytes pb_plan = pinned_after_cache(pf);
             la.pinned = pb_plan.total();
@@ -675,6 +670,11 @@ int cache_size(Context& context) {
     context.peer_prompt_bytes = peer_prompt_bytes;
     context.xcache = &xcache;
     context.kv_tail_slots = &kv_tail_slots;
+    if (basalt::core::qsa_disk_pooled_vmm() && xcache.slots() != requested_slots) {
+        basalt::log::error("basalt generate", "disk pooled VMM: fixed expert cache changed from %d to %lld slots",
+                          requested_slots, (long long) xcache.slots());
+        return 1;
+    }
     return cache_fill(context);
 }
 

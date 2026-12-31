@@ -62,6 +62,7 @@ int64_t g_kv_resident = 0;
 int g_kv_window_rows = 8;
 uint64_t g_kv_host_bytes = 0;
 std::string g_kv_disk_dir;
+bool g_disk_pooled_vmm = false;
 // the elastic KV's floor (0: off)
 int64_t g_kv_elastic = 0;
 bool g_kv_lazy = false;
@@ -146,6 +147,8 @@ void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0;
 int64_t qsa_kv_resident() { return g_kv_resident; }
 void qsa_set_kv_disk_dir(const std::string& dir) { g_kv_disk_dir = dir; }
 const std::string& qsa_kv_disk_dir() { return g_kv_disk_dir; }
+void qsa_set_disk_pooled_vmm(bool enabled) { g_disk_pooled_vmm = enabled; }
+bool qsa_disk_pooled_vmm() { return g_disk_pooled_vmm; }
 // main sized the streamed minimum for 8-row windows; the start sets the run's own width with the KV flags.
 void qsa_set_kv_window_rows(int rows) { g_kv_window_rows = rows > 0 ? rows : 8; }
 int qsa_kv_window_rows() { return g_kv_window_rows; }
@@ -231,7 +234,9 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (p.mode == 1) n += basalt::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
-    if (!elastic) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;               // pooled
+    const bool disk_pooled = g_disk_pooled_vmm && !g_kv_disk_dir.empty() && g_kv_fp4 &&
+                             p.mode == 1 && ring_cells == 0;
+    if (!elastic && !disk_pooled) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;   // pooled
     n += 16;                                                                   // block_pos
     if (with_rope && !elastic) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;   // cos + sin tables
     n += basalt::kernels::qsa_step_bytes();                                    // counts
@@ -241,10 +246,19 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope, int64_t ring_cells,
-                        basalt::kernels::KvDiskBacking* kv_disk, int kv_disk_layer) {
+                        basalt::kernels::KvDiskBacking* kv_disk, int kv_disk_layer, KvArena* disk_pooled) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
+    const bool pooled_vmm = g_disk_pooled_vmm && !g_kv_disk_dir.empty() && g_kv_fp4 &&
+                            p.mode == 1 && ring_cells == 0;
+    if (pooled_vmm != (disk_pooled != nullptr) ||
+        (pooled_vmm && (!kv_disk || !disk_pooled->usable() || disk_pooled->cells() <= 0 ||
+                        kv_disk_layer < 0 || !disk_pooled->array((size_t) kv_disk_layer) ||
+                        g_kv_elastic > 0 || s.idx_dim != 128 || s.idx_block != 4 || s.page_size != 4))) {
+        basalt::log::error("basalt", "disk pooled VMM: invalid state layout");
+        return 0;
+    }
     Cursor c{(uint8_t*) base};
     st.kv_int8 = g_kv_int8 && !g_kv_q4;
     st.kv_q4 = g_kv_q4;
@@ -483,7 +497,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
-    if (!elastic) {
+    if (pooled_vmm) {
+        st.idx_pooled = (float*) disk_pooled->array((size_t) kv_disk_layer);
+        st.idx_pooled_stride = s.idx_dim;
+        st.idx_pooled_arena = disk_pooled;
+    } else if (!elastic) {
         st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
         st.idx_pooled_stride = s.idx_dim;
         st.idx_pooled_arena = nullptr;

@@ -57,7 +57,9 @@ constexpr uint64_t kMiB = 1ull << 20;
 
 // The session sizes use the same KV format and resident window as run_engine. Clear both on the way out.
 struct KvSwitches {
+    const bool pooled_vmm = basalt::core::qsa_disk_pooled_vmm();
     KvSwitches(const std::string& kv, int64_t resident, const std::string& disk_dir, int window_rows) {
+        basalt::core::qsa_set_disk_pooled_vmm(false);   // retain the full index budget in dry plans
         basalt::core::qsa_set_kv_int8(kv == "int8");
         basalt::core::qsa_set_kv_fp4(kv == "nvfp4");
         basalt::core::qsa_set_kv_hybrid(kv == "k8v4");
@@ -68,6 +70,7 @@ struct KvSwitches {
         basalt::core::qsa_set_kv_window_rows(window_rows);
     }
     ~KvSwitches() {
+        basalt::core::qsa_set_disk_pooled_vmm(pooled_vmm);
         basalt::core::qsa_set_kv_int8(false);
         basalt::core::qsa_set_kv_fp4(false);
         basalt::core::qsa_set_kv_hybrid(false);
@@ -743,10 +746,19 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                                           core::vmm::granularity())
             : 0;
     // the checkpoint pool: the conversations --prompt-cache keeps and one for a save, each a running state, up to its limit
-    const uint64_t running = la.checkpoint_layers > 0 ? generate::late_bytes(la, 0, 0, false).checkpoint : 0;
-    const uint64_t checkpoints = o.prompt_cache > 0 ? std::min<uint64_t>((uint64_t) o.checkpoint_pool_mib * kMiB,
-                                                                         (uint64_t) (o.prompt_cache + 1) * running)
-                                                    : 0;
+    const bool exact_checkpoints = generate::exact_checkpoint_experiment();
+    const uint64_t running = la.checkpoint_layers > 0
+        ? (exact_checkpoints ? core::running_checkpoint_bytes(core::conversation_checkpoint_bytes(g, 0, la.checkpoint_layers))
+                             : generate::late_bytes(la, 0, 0, false).checkpoint) : 0;
+    uint64_t checkpoints = o.prompt_cache > 0 ? std::min<uint64_t>((uint64_t) o.checkpoint_pool_mib * kMiB,
+                                                                   (uint64_t) (o.prompt_cache + 1) * running) : 0;
+    uint64_t checkpoint_topup = 0;
+    if (exact_checkpoints && running > 0) {
+        const uint64_t limit = (uint64_t) o.checkpoint_pool_mib * kMiB;
+        const auto blocks = generate::checkpoint_blocks(running, {running}, limit, o.prompt_cache, 0);
+        checkpoints = blocks.pinned;
+        checkpoint_topup = generate::checkpoint_topup({running}, blocks.keep, running, limit, o.prompt_cache, std::max<int64_t>(1, o.batch));
+    }
     if (!split) {   // the host bytes the server locks after the cache (pin_plan.hpp): the RAM copy of the experts and the checkpoints
         generate::PinFacts pf;
         pf.experts_in_ram = r.resident_cpu_experts;
@@ -767,6 +779,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         pf.ram_known = true;
         pf.pinnable = ask.host_available;
         pf.checkpoints = checkpoints;
+        pf.checkpoint_topup = checkpoint_topup;
         la.pinned = generate::pinned_after_cache(pf).total();
     }
     const generate::LateBytes sized = generate::late_bytes(la, rows, graph_budget, false);   // what the cache is sized beside

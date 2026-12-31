@@ -3,6 +3,7 @@
 #include "err_line.hpp"
 #include "preempt_policy.hpp"
 #include "session_runtime.hpp"
+#include "restore_failure.hpp"
 #include "basalt/model/image_pair.hpp"
 
 #include <cctype>
@@ -108,8 +109,12 @@ bool SessionRuntime::swap_in(int b) {
     if (r.ok()) r = s.running_restore_begin(sl.p);
     if (r.ok()) r = s.running_state(sl.p, false, rs);
     if (r.ok() && rs.bytes() != sl.swap_state.size()) r = {basalt::model::Status::Error, "the running state's size"};
-    if (std::string e; r.ok() && !basalt::core::running_copy_in(rs, sl.swap_state.data(), e)) r = {basalt::model::Status::Error, e};
-    if (r.ok()) r = s.running_restored(sl.p, sl.swap_state.data());
+    if (std::string e; r.ok() && !basalt::core::running_copy_in(rs, sl.swap_state.data(), e))
+        throw RunningRestoreFailure{std::move(e)};
+    if (r.ok()) {
+        r = s.running_restored(sl.p, sl.swap_state.data());
+        if (!r.ok()) throw RunningRestoreFailure{std::move(r.message)};
+    }
     if (r.ok() && (int64_t) sl.ids.size() >= sl.p) r = s.set_history(sl.ids.data(), sl.p);
     if (r.ok()) s.set_adapter(sl.active_adapter());
     if (!r.ok()) {
