@@ -327,6 +327,27 @@ int main() {
         // more fit too (81920 tokens); fp8 halves the KV
         CHECK(has(j, "\"largest_context\":{\"fp16\":{\"starts\":114688,\"fits\":81920},\"fp8\":{\"starts\":229376,\"fits\":163840}}"));
     }
+    // An explicit single-card expert target can stay resident farther than the entire model's experts.
+    // The requested launch may itself be refused; the estimate still describes alternative launch caps.
+    {
+        MemoryAsk a = ask("fp16", 140000);
+        a.req.expert_cache = 32;
+        const auto j = memory_json(planner, a);
+        CHECK(has(j, "\"verdict\":\"no\""));
+        CHECK(has(j, "\"requested_expert_launch\":{\"slots\":32,\"max_context\":98304,\"step\":1024}"));
+        a.req.expert_cache = 64;
+        CHECK(has(memory_json(planner, a), "\"requested_expert_launch\":{\"slots\":64,\"max_context\":81920,\"step\":1024}"));
+        a.req.expert_cache = 65;
+        CHECK(has(memory_json(planner, a), "\"requested_expert_launch\":{\"slots\":65,\"max_context\":0,\"step\":1024}"));
+        a.req.expert_cache = 0;
+        CHECK(!has(memory_json(planner, a), "\"requested_expert_launch\""));
+        a.req.expert_cache = 32;
+        a.cards.push_back(a.cards[0]);
+        CHECK(!has(memory_json(planner, a), "\"requested_expert_launch\""));
+        a.cards.pop_back();
+        a.kv = "fp8";
+        CHECK(has(memory_json(planner, a), "\"requested_expert_launch\":{\"slots\":32,\"max_context\":196608,\"step\":1024}"));
+    }
     // a context whose KV leaves room for some experts only: it starts with the rest in RAM
     {
         const std::string j = memory_json(planner, ask("fp16", 98304));

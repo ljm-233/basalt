@@ -41,6 +41,7 @@ bool Session::experts_all_resident() const {
 }
 
 Session::Session(Engine& e, int b) : e_(e), b_(b) {
+    solo_dispatch_.enabled = basalt::core::exp_flag("solo_dispatch_profile", 0) == 1.0;
     draws_.init((int) e_.n_vocab, [this](size_t bytes) -> void* {
         return cudaMalloc(&bias_buffer_, bytes) == cudaSuccess ? bias_buffer_ : nullptr;
     });
@@ -54,6 +55,7 @@ Session::~Session() {
 }
 
 void Session::reset() {
+    solo_dispatch_.clear();
     cum_ = basalt::core::DraftCumAdapt(e_.draft_table());
     acc_ = 0.6;
     since_draft_ = 0;
@@ -767,7 +769,8 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
         return {};
     }
     if (stopped == 2) return {Status::Refused, err};
-    if (r.stop && r.stop()) {   // the engine ends a cancelled read
+    if (r.stop && r.stop() && (basalt::core::exp_flag("resident_grouped") != 1 || err == "cancelled")) {
+        // The resident grouped experiment distinguishes a clean STOP from a simultaneous hard error.
         // cancels are ordinary traffic, so the level is info; the message stays because it may be the first
         // witness of a device error
         basalt::log::info("basalt serve", "a prompt read stopped (code %lld, pos %lld): %s", (long long) stopped,

@@ -8,6 +8,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+
+#include "packed_prefix.hpp"
 #include <type_traits>
 
 #include "basalt/kernels/wait_abort.hpp"
@@ -92,7 +95,72 @@ void free_direct_mapped(uint8_t*& h, uint8_t*& d) {
 
 }  // namespace
 
+struct KvDiskBacking::PackedShadow {
+    platform::DirectFile file;
+    packed::Prefix prefix;
+    std::string dir;
+    int64_t limit = 0;
+    uint64_t canonical_max = 0;
+    uint64_t read_bytes = 0, written_bytes = 0, fallbacks = 0;
+};
+KvDiskBacking::KvDiskBacking() = default;
 KvDiskBacking::~KvDiskBacking() { release(); }
+
+bool KvDiskBacking::begin_packed_prefix(int64_t limit, bool& enabled, std::string& err) {
+    enabled = false;
+    if (!wait_async_flush(err)) return false;
+    close_packed_prefix();
+    if (!packed::supported() || fmt_ != kKvQ4 || page_bytes_ != packed::pad ||
+        2 * half_code_bytes_ != packed::native || n_layers_ != 10 || max_blocks_ <= 0 ||
+        max_blocks_ > (int64_t{1} << 20) || limit <= 0 || limit > max_blocks_ ||
+        limit % packed::tile || staging_blocks_ % packed::tile || !file_.bypasses_cache()) return true;
+    for (const auto& l : layers_) if (!l.registered || l.flushed_blocks != 0) return true;
+    constexpr uint64_t floor = uint64_t{35} << 30;
+    const uint64_t original = uint64_t(n_layers_) * uint64_t(max_blocks_) * packed::pad;
+    const uint64_t extra = uint64_t(n_layers_) * uint64_t(limit) * packed::native;
+    try {
+        auto m = std::make_unique<PackedShadow>();
+        m->dir = std::filesystem::path(file_path_).parent_path().string();
+        const uint64_t avail = platform::disk_free_bytes(m->dir);
+        if (avail < floor || original > avail - floor || extra > avail - floor - original) {
+            basalt::log::info("basalt prefill", "packed prefix skipped: disk headroom");
+            return true;
+        }
+        std::string local;
+        if (!m->prefix.start(n_layers_, limit, max_blocks_) ||
+            !m->file.create_rw_exclusive(file_path_ + ".packed", local, 1) || !m->file.bypasses_cache()) {
+            basalt::log::info("basalt prefill", "packed prefix skipped: optional backing not available");
+            return true;
+        }
+        m->limit = limit;
+        m->canonical_max = original;
+        packed_shadow_ = std::move(m);
+        enabled = true;
+        basalt::log::info("basalt prefill", "packed prefix enabled: limit_blocks=%lld max_extra_B=%llu",
+                          (long long) limit, (unsigned long long) extra);
+    } catch (...) {
+        // Optional mirror allocation/open failures do not affect the authoritative store.
+        enabled = false;
+        close_packed_prefix();
+    }
+    return true;
+}
+
+void KvDiskBacking::close_packed_prefix(bool restore_padding) {
+    if (!packed_shadow_) return;
+    if (restore_padding) packed::clear_padding(h_stage_codes_, staging_blocks_);
+    auto& m = *packed_shadow_;
+    basalt::log::info("basalt prefill", "packed prefix closed: read_B=%llu write_B=%llu fallbacks=%llu",
+                      (unsigned long long) m.read_bytes, (unsigned long long) m.written_bytes,
+                      (unsigned long long) m.fallbacks);
+    packed_shadow_.reset();
+}
+bool KvDiskBacking::end_packed_prefix(std::string& err) {
+    if (!packed_shadow_) return true;
+    const bool ok = wait_async_flush(err);
+    close_packed_prefix();
+    return ok;
+}
 
 bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_blocks, const QsaShapes& s, std::string& err,
                          int64_t ring_blocks, int64_t staging_blocks, int fmt) {
@@ -248,6 +316,7 @@ void KvDiskBacking::release() {
     }
     drain_pending_.store(false, std::memory_order_relaxed);
 
+    close_packed_prefix(false);
     file_.close();
     file_path_.clear();
 
@@ -357,6 +426,7 @@ bool KvDiskBacking::flush_committed(int layer, int64_t upto_blocks, std::string&
         return false;
     }
 
+    if (packed_shadow_) packed_shadow_->prefix.close(); // ring writes cannot extend the packed prefix
     int64_t cur = L.flushed_blocks;
     while (cur < upto_blocks) {
         const int64_t n = std::min<int64_t>(kFlushBatchBlocks, upto_blocks - cur);
@@ -412,6 +482,7 @@ bool KvDiskBacking::write_staged_blocks(int layer, int64_t blk0, int64_t n, std:
                         h_stage_scales_ + ((size_t) i * 2 + 1) * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
         }
     }
+    if (packed_shadow_) packed::clear_padding(h_stage_codes_, n);
     if (!file_.write_all(file_offset(layer, blk0), h_stage_codes_, (uint32_t) (n * page_bytes_), err)) {
         latch_error(err);
         return false;
@@ -421,6 +492,30 @@ bool KvDiskBacking::write_staged_blocks(int layer, int64_t blk0, int64_t n, std:
         counters_.disk_writes += (uint64_t) n;
         counters_.bytes_written += (uint64_t) n * page_bytes_;
         counters_.write_batches += 1;
+    }
+    if (packed_shadow_ && packed_shadow_->prefix.live() && blk0 < packed_shadow_->limit) {
+        auto& m = *packed_shadow_;
+        constexpr uint64_t floor = uint64_t{35} << 30;
+        const uint64_t avail = platform::disk_free_bytes(m.dir);
+        const uint64_t need = uint64_t(n) * packed::native;
+        if (avail < floor || m.canonical_max > avail - floor || need > avail - floor - m.canonical_max) {
+            m.prefix.close();
+            ++m.fallbacks;
+        } else {
+            auto write = [&](uint64_t offset, uint8_t* buf, size_t bytes) {
+                std::string local;
+                if (!m.file.write_all(offset, buf, bytes, local)) return false;
+                m.written_bytes += bytes;
+                return true;
+            };
+            const auto r = m.prefix.append(m.prefix.epoch(), layer, blk0, n, h_stage_codes_,
+                                           size_t(staging_blocks_) * size_t(page_bytes_), true, write);
+            if (r == packed::Result::Failed) ++m.fallbacks;
+            if (r == packed::Result::Hit) {
+                std::lock_guard<std::mutex> lk(cnt_mu_);
+                counters_.bytes_written += need;
+            }
+        }
     }
     return true;
 }
@@ -551,7 +646,24 @@ bool KvDiskBacking::stage_to_device(int layer, const QsaAttnPools& stage, int64_
     int64_t off = first_block;
     while (off < disk_end) {
         const int64_t n = std::min<int64_t>(staging_blocks_, disk_end - off);
-        if (!file_.read_all(file_offset(layer, off), h_stage_codes_, (uint32_t) (n * page_bytes_), err)) {
+        KvDiskDev read_dev = dev;
+        bool packed_read = false;
+        if (packed_shadow_ && packed_shadow_->prefix.live()) {
+            auto& m = *packed_shadow_;
+            auto read = [&](uint64_t offset, uint8_t* buf, size_t bytes) {
+                std::string local;
+                return m.file.read_all(offset, buf, bytes, local);
+            };
+            const auto r = m.prefix.read(m.prefix.epoch(), layer, off, n, h_stage_codes_,
+                                         size_t(staging_blocks_) * size_t(page_bytes_), read);
+            if (r == packed::Result::Hit) {
+                read_dev.page_bytes = packed::native;
+                m.read_bytes += uint64_t(n) * packed::native;
+                packed_read = true;
+            } else if (r == packed::Result::Failed) ++m.fallbacks;
+        }
+        if (!packed_read &&
+            !file_.read_all(file_offset(layer, off), h_stage_codes_, (uint32_t) (n * page_bytes_), err)) {
             latch_error(err);
             return false;
         }
@@ -564,7 +676,7 @@ bool KvDiskBacking::stage_to_device(int layer, const QsaAttnPools& stage, int64_
                             L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
             }
         }
-        kv_disk_unpack_to_stage(stage, off, n, dev, stream);
+        kv_disk_unpack_to_stage(stage, off, n, read_dev, stream);
         const cudaError_t se = cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
         if (se != cudaSuccess) {
             err = std::string("kv_disk: stage unpack sync: ") + cudaGetErrorString(se);
@@ -574,7 +686,7 @@ bool KvDiskBacking::stage_to_device(int layer, const QsaAttnPools& stage, int64_
         {
             std::lock_guard<std::mutex> lk(cnt_mu_);
             counters_.disk_reads += (uint64_t) n;
-            counters_.bytes_read += (uint64_t) n * page_bytes_;
+            counters_.bytes_read += (uint64_t) n * read_dev.page_bytes;
             counters_.read_batches += 1;
         }
         off += n;
@@ -702,6 +814,7 @@ bool KvDiskBacking::copy_tail_block_to_ring(int layer, const QsaAttnPools& stage
 bool KvDiskBacking::prepare_decode_pos(int64_t pos, int64_t page_size, bool& rewound, std::string& err) {
     rewound = false;
     if (!wait_async_flush(err)) return false;
+    close_packed_prefix();
     if (!initialized_.load(std::memory_order_acquire) || pos < 0 || page_size <= 0) return true;
     drain_prefetch();
     const int64_t blk = pos / page_size;
@@ -741,6 +854,7 @@ void KvDiskBacking::reset_state() {
         std::string ignored;
         (void) wait_async_flush(ignored);
     }
+    close_packed_prefix();
     drain_prefetch();
     error_latched_.store(false, std::memory_order_release);
     {
@@ -764,6 +878,7 @@ void KvDiskBacking::rewind_blocks(int layer, int64_t new_blocks) {
         (void) wait_async_flush(ignored);
     }
     if (layer >= 0 && layer < (int) layers_.size()) {
+        if (packed_shadow_) packed_shadow_->prefix.close();
         drain_prefetch();
         const int64_t clamped = std::min(layers_[(size_t) layer].flushed_blocks, std::max<int64_t>(0, new_blocks));
         publish_flushed(layer, clamped);
