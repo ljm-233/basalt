@@ -515,6 +515,13 @@ basalt_embed_manifest(qwen4_cpu_dispatch_test)
 basalt_cpu_test(NAME qwen4_cpu_dispatch_test COMMAND qwen4_cpu_dispatch_test)
 set_tests_properties(qwen4_cpu_dispatch_test PROPERTIES TIMEOUT 60)
 
+add_executable(qwen4_medium_read_test tests/program/qwen4_medium_read_test.cpp)
+target_include_directories(qwen4_medium_read_test PRIVATE src/models/qwen4exp/serve)
+target_link_libraries(qwen4_medium_read_test PRIVATE warnings)
+basalt_embed_manifest(qwen4_medium_read_test)
+basalt_cpu_test(NAME qwen4_medium_read_test COMMAND qwen4_medium_read_test)
+set_tests_properties(qwen4_medium_read_test PROPERTIES TIMEOUT 60)
+
 # a sent pick's log probability and the row's likeliest tokens (CPU only)
 add_executable(logprobs_test tests/program/logprobs_test.cpp)
 target_include_directories(logprobs_test PRIVATE src/program/serve include)

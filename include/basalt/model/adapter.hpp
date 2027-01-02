@@ -214,6 +214,9 @@ struct PrefillRequest : PrefillCallbacks {
     int64_t rows_after = -1;
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
+    /// Optional model-read hint: the slot holds a validated restored prefix and this read starts exactly there.
+    /// Default false; ignored by models other than qwen4exp's opt-in medium-read experiment.
+    bool medium_read_prefix = false;
     PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true
     int chunk_rows = 0;                  ///< the original chunk partition of a cooperatively resumed part
     bool beside = false;                 ///< other sessions' decode windows run while this reads (read_beside): the read may
