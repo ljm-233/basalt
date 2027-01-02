@@ -2,6 +2,8 @@
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/core/expert_source.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
@@ -56,13 +58,25 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
     if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
     if (!publish_route(l)) return false;
     if (ahead_n > 0 && l + 1 < c_le && needs_route_guess(m.host_res, l + 1, g.n_expert)) {
-        const core::LayerView vn(*m.wt, l + 1);
-        const core::WeightRef* wrn = vn.get("ffn_gate_inp.weight");
-        std::string e2;
-        if (wrn != nullptr && bf16_proj(m.gemm, wrn, m.mixed_bf, m.logits, T, vn.name("ffn_gate_inp.weight"), e2)) {
-            route(m.logits, m.guess_ids, m.guess_w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
-            copy_i32(m.guess_host_dev, m.guess_ids, T * K, m.cs);
-            guess_for = l + 1;
+        static const bool skip_unbacked = core::exp_flag("prefill_guess_skip_unbacked", 0) == 1;
+        static const bool guess_diag = core::exp_flag("prefill_guess_diag", 0) == 1;
+        // FileExpertSource::pinned() is false for every expert before its RAM complement is ready.
+        // copy_ahead only stages pinned blobs, so its speculative router cannot supply a copy in that state.
+        const auto* file = (skip_unbacked || guess_diag) ? dynamic_cast<const core::FileExpertSource*>(m.src) : nullptr;
+        const bool unbacked = file != nullptr && !file->complement_ready();
+        const bool skip = skip_unbacked && unbacked;
+        if (guess_diag)
+            basalt::log::info("basalt prefill", "route guess intent: rows=%lld layer=%lld no_complement=%d skip=%d",
+                             (long long) T, (long long) (l + 1), int(unbacked), int(skip));
+        if (!skip) {
+            const core::LayerView vn(*m.wt, l + 1);
+            const core::WeightRef* wrn = vn.get("ffn_gate_inp.weight");
+            std::string e2;
+            if (wrn != nullptr && bf16_proj(m.gemm, wrn, m.mixed_bf, m.logits, T, vn.name("ffn_gate_inp.weight"), e2)) {
+                route(m.logits, m.guess_ids, m.guess_w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
+                copy_i32(m.guess_host_dev, m.guess_ids, T * K, m.cs);
+                guess_for = l + 1;
+            }
         }
     }
     if (!shared_expert(v, wgi, wsg, wsu, wsd, gate_with_router)) return false;
