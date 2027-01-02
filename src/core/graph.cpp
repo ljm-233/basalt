@@ -60,6 +60,7 @@ void CapturedGraph::reset() {
 }
 
 bool CapturedGraph::begin(void* stream, std::string& err) {
+    if (capturing_) { err = "begin: this CapturedGraph is already capturing"; return false; }
     if (graph_ || exec_) { err = "begin: this CapturedGraph is already recorded"; return false; }
     const cudaError_t e = cudaStreamBeginCapture((cudaStream_t) stream, cudaStreamCaptureModeThreadLocal);
     if (e != cudaSuccess) { status_ = e; return fail(err, "cudaStreamBeginCapture", e); }
@@ -69,6 +70,13 @@ bool CapturedGraph::begin(void* stream, std::string& err) {
 }
 
 bool CapturedGraph::end(void* stream, std::string& err, Priority priority) {
+    if (!capturing_) { err = "end: this CapturedGraph is not capturing"; return false; }
+    if (stream != capture_stream_) {
+        status_ = cudaErrorInvalidValue;
+        reset();
+        err = "end: stream differs from the capture stream";
+        return false;
+    }
     cudaError_t e = cudaStreamEndCapture((cudaStream_t) stream, &graph_);
     // EndCapture also ends an invalidated capture. Never end it again during destruction.
     capturing_ = false;

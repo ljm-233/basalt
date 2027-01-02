@@ -114,6 +114,53 @@ int main() {
     check(reg.record(LayerType::GDN, 5, [&] { memset_body(stream, d_x); }, err),
           "retry after an invalidating body");
 
+    // A moved owner must keep the capture, while rejecting a second begin or the wrong end stream.
+    cudaStream_t other = nullptr;
+    if (cudaStreamCreate(&other) != cudaSuccess) return 1;
+    {
+        CapturedGraph original;
+        check(original.begin(stream, err), "begin before active move");
+        memset_body(stream, d_x);
+        CapturedGraph moved(std::move(original));
+        check(moved.end(stream, err), "moved capture ends on its original stream");
+    }
+    {
+        CapturedGraph wrong;
+        check(wrong.begin(stream, err), "begin before wrong-stream end");
+        memset_body(stream, d_x);
+        check(!wrong.end(other, err), "end rejects a different stream");
+        (void) cudaGetLastError();
+    }
+    cudaStreamCaptureStatus capture_state = cudaStreamCaptureStatusNone;
+    const auto query = cudaStreamIsCapturing(stream, &capture_state);
+    check(query == cudaSuccess && capture_state == cudaStreamCaptureStatusNone,
+          "wrong-stream end releases the original capture");
+    // Clean up a failing baseline before checking subsequent cases.
+    if (query == cudaSuccess && capture_state != cudaStreamCaptureStatusNone) {
+        cudaGraph_t abandoned = nullptr;
+        (void) cudaStreamEndCapture(stream, &abandoned);
+        if (abandoned) cudaGraphDestroy(abandoned);
+        (void) cudaGetLastError();
+    }
+    {
+        CapturedGraph second;
+        check(second.begin(stream, err), "begin after wrong-stream end");
+        memset_body(stream, d_x);
+        check(!second.begin(other, err), "begin rejects another capture on the same owner");
+        cudaStreamCaptureStatus other_state = cudaStreamCaptureStatusNone;
+        const auto other_query = cudaStreamIsCapturing(other, &other_state);
+        check(other_query == cudaSuccess && other_state == cudaStreamCaptureStatusNone,
+              "second begin did not capture the other stream");
+        if (other_query == cudaSuccess && other_state != cudaStreamCaptureStatusNone) {
+            cudaGraph_t abandoned = nullptr;
+            (void) cudaStreamEndCapture(other, &abandoned);
+            if (abandoned) cudaGraphDestroy(abandoned);
+            (void) cudaGetLastError();
+        }
+        check(second.end(stream, err), "first capture can still be ended");
+    }
+    cudaStreamDestroy(other);
+
     cudaFree(d_x);
     cudaStreamDestroy(stream);
     return fails ? 1 : 0;
