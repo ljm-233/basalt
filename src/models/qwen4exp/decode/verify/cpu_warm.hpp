@@ -24,7 +24,9 @@ struct CpuWarm {
     int n_expert = 0, n_embd = 0, k = 0;
     size_t bytes = 0, down_off = 0;   ///< a blob's bytes, where its down rows start
     ExpertSource* src = nullptr;
-    const FileExpertSource* file_diag_src = nullptr;
+    const FileExpertSource* file_src = nullptr;
+    bool skip_unresident = false;
+    uint64_t skipped_unresident = 0;
     CpuWarmDiag diag;
     // the job in flight
     int layer = 0, n_tok = 0;
