@@ -1,5 +1,7 @@
 // src/models/qwen4exp/decode/expert_dispatch.cpp - the pool's side of a layer: which routed experts go where.
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/models/qwen4exp/phase_shadow_trace.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -42,7 +44,7 @@ namespace basalt::core {
 // ================================ THE ADAPTER ================================
 
 // Read-ahead for what the CPU tier may read from the file: every routed id that no GPU holds.
-static void advise_routed(ExpertDispatch& d, const int32_t* ids, int64_t n) {
+static void advise_routed(ExpertDispatch& d, const int32_t* ids, int64_t n, uint64_t shadow_w) {
     int32_t want[128];
     int64_t m = 0;
     for (int64_t i = 0; i < n && m < 128; ++i) {
@@ -54,7 +56,11 @@ static void advise_routed(ExpertDispatch& d, const int32_t* ids, int64_t n) {
         for (int64_t j = 0; j < m && !seen; ++j) seen = want[j] == e;
         if (!seen) want[m++] = e;
     }
-    if (m > 0) d.src->advise_cpu(d.layers, want, m);
+    if (m > 0) {
+        // Timestamp immediately before the native hint call; never reuse the later CPU job timestamp for it.
+        if (shadow_w) phase_shadow::note_hint(shadow_w, d.layers, m, want);
+        d.src->advise_cpu(d.layers, want, m);
+    }
 }
 
 void expert_pool_dispatch(void* user, const float*, const int32_t*, const float*, int64_t n_embd, int64_t, float*) {
@@ -130,6 +136,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) (n_tok * k));
     if ((int64_t) d.fetch_groups.size() <= d.layers) d.fetch_groups.resize((size_t) d.layers + 1, 0);
     d.fetch_groups[(size_t) d.layers] = 0;
+    static const bool shadow_trace = phase_shadow::enabled();
+    const uint64_t shadow_w = shadow_trace && !d.prompt ? phase_shadow::current(&d) : 0;
+    // Route IDs are available here, before usage/advice. One actual CPU job per routed expert; no blob lookups added.
+    const uint64_t shadow_route_ns = shadow_w ? phase_shadow::now() : 0;
+    phase_shadow::FileJob shadow_jobs[32];
+    size_t shadow_n = 0;
     const auto c0 = std::chrono::steady_clock::now();
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
@@ -137,7 +149,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += d.usage_weight;
     // ---- the GPU's share, decided and published FIRST so the GPU starts while the CPU works.  Distinct experts in
     // routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
-    if (n <= kMaxWindowEntries) advise_routed(d, ids, n);
+    if (n <= kMaxWindowEntries) advise_routed(d, ids, n, shadow_w);
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     // the device planned the layer; only its CPU entries are the pool's
     const bool ext = d.plan != nullptr && d.plan->ext_kind != nullptr && n <= kMaxWindowEntries;
@@ -280,6 +292,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             return;
         }
     }
+    // Complete route D with the final actual kind (CPU / VRAM / PCIe / peer) of every entry.
+    if (shadow_w) {
+        if (n <= kMaxWindowEntries)
+            phase_shadow::note_routes(shadow_w, d.layers, ids, kind, n, shadow_route_ns);
+        else
+            phase_shadow::mark_overflow(shadow_w, phase_shadow::InvalidOverflowRoute);
+    }
     // the GPU's copy_rows_from_mapped zeroes the rows it computed itself
     const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap);
     bool any_cpu = false;
@@ -338,6 +357,23 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int16_t& jo = d.job_of[(size_t) e];
             if (jo >= 0 && d.jobs_multi[(size_t) jo].nt == MAXT) jo = -1;   // a full job: the next entries of the expert start another
             if (jo < 0) {
+                if (shadow_w) {
+                    if (shadow_n >= 32) {
+                        phase_shadow::mark_overflow(shadow_w, phase_shadow::InvalidOverflowJob);
+                    } else {
+                        const bool sp = d.src->pinned(d.layers, e);
+                        bool sf = false;
+                        if (!sp) {
+                            int fd = -1; uint64_t off = 0;
+                            sf = d.src->file_extent(d.layers, e, fd, off) && fd >= 0;
+                        }
+                        const uint8_t origin = sp ? phase_shadow::JobPinned
+                                                    : sf ? phase_shadow::JobFile : phase_shadow::JobUnknown;
+                        // cpu_job_ns: start of this actual CPU job (metadata only; no physical read claim).
+                        shadow_jobs[shadow_n++] = {phase_shadow::now(), (uint64_t) lay.blob_size(d.layers, e),
+                                                    (int32_t) e, origin};
+                    }
+                }
                 const uint8_t* b = d.src->blob(d.layers, e);
                 if (b == nullptr) {
                     d.failed = true;
@@ -406,6 +442,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.ms_run += ms(c3, c4);
     if (njobs > 0 && n_tok > 12 && !d.fixed_costs) d.cpu_us_expert += 0.02 * (1e3 * ms(c3, c4) / (double) njobs - d.cpu_us_expert);   // (what the pool took a job: a wide window's)
     d.multi_misses += njobs;
+    if (shadow_w && shadow_n) phase_shadow::note_jobs(shadow_w, d.layers, shadow_jobs, shadow_n);
     ++d.layers;
     d.experts += n_tok * k;
 }

@@ -5,6 +5,7 @@
 #include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/phase_shadow_trace.hpp"
 #include "session.hpp"
 
 #include <algorithm>
@@ -93,6 +94,17 @@ bool Engine::round_begin(int running, std::string& e) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;
+        namespace sh = basalt::core::phase_shadow;
+        const bool sh_batch = sh::enabled() && running <= 1 &&
+                              sh::candidate_scope_reason(
+                                  multi_gpu, stages.empty(), xpeers.empty(), tp.active, peer.valid(), srcp == &src,
+                                  src.mapped(), src.complement_ready(), host_res.size() == (size_t) sh::kResBits,
+                                  drive.d.host_res == host_res.data()) == sh::CandOk &&
+                              g.n_layers == 40 && g.n_expert == 256 &&
+                              drive.d.usage.size() == (size_t) (40 * 256);
+        const int sh_stage0 = xq_stage;
+        const uint64_t sh_p_before = sh::plan.open && sh::plan.engine == this ? sh::plan.id : 0;
+        const char* sh_action = "none";
         // each step lands at its window count, whether or not the copies are done (the window waits for them): which
         // experts the GPU computes and which the CPU does round differently, so a swap landing when a copy happens to
         // finish would change a row's bits from run to run
@@ -103,6 +115,7 @@ bool Engine::round_begin(int running, std::string& e) {
         }
         {
             if (xq_stage != 0) {
+                sh_action = "advance";
                 const int was = xq_stage;
                 ok = xq_advance(true);
                 // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
@@ -124,6 +137,7 @@ bool Engine::round_begin(int running, std::string& e) {
                 }
                 acted = true;
             } else if (ba_win % o.adapt_every == 0) {
+                sh_action = "round";
                 const int64_t np0 = xq_noplace;
                 ok = xq_round();
                 ba_swaps += (int64_t) xq.size();
@@ -131,6 +145,11 @@ bool Engine::round_begin(int running, std::string& e) {
                 ++ba_rounds;
                 acted = true;
             }
+        }
+        if (sh_batch) {
+            const uint64_t sh_p = sh::plan.open && sh::plan.engine == this ? sh::plan.id : sh_p_before;
+            sh::emit_batch_round(sh::current_request_epoch(), ba_win, sh_stage0, sh_action, xq_stage, ok,
+                                 xq.size(), sh_p);
         }
         std::string perr;
         if (ok && acted && !ver.dm_presync(perr)) {

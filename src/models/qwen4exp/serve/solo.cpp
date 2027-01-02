@@ -3,6 +3,7 @@
 // one conversation's windows run on the verifier's solo path, its kept rows commit at once, and the draft layer drafts from
 // the window's rows, all behind the same session hooks as a slot.
 #include "basalt/core/diag.hpp"
+#include "basalt/models/qwen4exp/phase_shadow_trace.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -138,6 +139,21 @@ void Engine::solo_leave(std::string& e) {
 }
 
 Result Engine::solo_window(const Session& slot, const basalt::model::DecodeRequest& r) {
+    static const bool shadow_trace = basalt::core::phase_shadow::enabled();
+    basalt::core::phase_shadow::WindowAttempt shadow_attempt(shadow_trace, r.n_tokens);
+    uint8_t shadow_excl = basalt::core::phase_shadow::ExclNone;
+    if (shadow_trace) {
+        if (r.n_tokens != 1) shadow_excl = basalt::core::phase_shadow::ExclNotSingleToken;
+        else if (drive.d.prompt) shadow_excl = basalt::core::phase_shadow::ExclPrompt;
+        else if (tp.active) shadow_excl = basalt::core::phase_shadow::ExclTp;
+        else if (peer.valid()) shadow_excl = basalt::core::phase_shadow::ExclPeer;
+        else if (multi_gpu) shadow_excl = basalt::core::phase_shadow::ExclMultiGpu;
+        else if (!stages.empty()) shadow_excl = basalt::core::phase_shadow::ExclStages;
+        else if (!xpeers.empty()) shadow_excl = basalt::core::phase_shadow::ExclXPeers;
+        else if (win_pool_user != (void*) &drive) shadow_excl = basalt::core::phase_shadow::ExclPoolUser;
+        else if (g.n_layers != 40 || g.n_expert != 256) shadow_excl = basalt::core::phase_shadow::ExclShape;
+        shadow_attempt.eligibility(shadow_excl == basalt::core::phase_shadow::ExclNone, shadow_excl);
+    }
     const int b = slot.slot();
     constexpr int MR = basalt::kernels::kVerifySegMaxT;
     const int owner = solo_b_ >= 0 ? solo_b_ : b;
@@ -244,6 +260,41 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
         drive.d.usage_weight = (float) ver.solo_max_t() / (float) r.n_tokens;
     const bool prioritize = loan_return_.state.active() && shape_index() == kA3bShape;
     if (prioritize) loan_return_.state.begin_window(drive.d.usage);
+    basalt::core::phase_shadow::CandidateInput shadow_ci;
+    if (shadow_trace && shadow_excl == basalt::core::phase_shadow::ExclNone) {
+        shadow_ci.reason = slots_running_ <= 1
+            ? basalt::core::phase_shadow::candidate_scope_reason(
+                  multi_gpu, stages.empty(), xpeers.empty(), tp.active, peer.valid(), srcp == &src, src.mapped(),
+                  src.complement_ready(), host_res.size() == (size_t) basalt::core::phase_shadow::kResBits,
+                  drive.d.host_res == host_res.data())
+            : basalt::core::phase_shadow::CandUnknown;
+        shadow_ci.res = host_res.data();
+        shadow_ci.n = host_res.size();
+        shadow_ci.source_tag =
+            basalt::core::phase_shadow::make_source_tag(srcp, host_res.data(), host_res.size(), g.n_layers, g.n_expert);
+        // Initial source validity bitmap (metadata only) is built once per request; each later window checks the
+        // source tag and rebuilds C_host from the confirmed residency table + this source mask.
+        basalt::core::phase_shadow::RequestState* rs = basalt::core::phase_shadow::active_request_state;
+        if (shadow_ci.reason == basalt::core::phase_shadow::CandOk && shadow_ci.n == (size_t) basalt::core::phase_shadow::kResBits && rs) {
+            if (!rs->source_mask_built && (!rs->source_seen || rs->source_valid)) {
+                std::memset(rs->source_mask, 0, basalt::core::phase_shadow::kResBytes);
+                for (int l = 0; l < basalt::core::phase_shadow::kLayers; ++l)
+                    for (int e = 0; e < basalt::core::phase_shadow::kExperts; ++e) {
+                        int fd = -1; uint64_t off = 0;
+                        if (src.file_extent(l, e, fd, off) && fd >= 0) {
+                            const size_t at = (size_t) l * (size_t) basalt::core::phase_shadow::kExperts + (size_t) e;
+                            rs->source_mask[at >> 3] |= (uint8_t) (1u << (at & 7u));
+                        }
+                    }
+                rs->source_mask_built = true;
+            }
+            if (rs->source_mask_built) shadow_ci.source_mask = rs->source_mask;
+        }
+    } else {
+        shadow_ci.reason = basalt::core::phase_shadow::CandUnknown;
+    }
+    basalt::core::phase_shadow::Scope shadow(shadow_trace && shadow_excl == basalt::core::phase_shadow::ExclNone && shadow_attempt.pending,
+                               &drive.d, r.pos, ba_win, &shadow_attempt, shadow_ci);
     // Known reply windows only; folded prompt reads do not belong in this timing.
     const bool cpu_diag = slot.solo_dispatch_.enabled && r.output_remaining > 0;
     const auto dispatch_snapshot = [&] {
@@ -253,6 +304,7 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     SoloDispatchProfile::Snapshot before;
     if (cpu_diag) before = dispatch_snapshot();
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
+    shadow.finish(ran && !drive.d.failed, drive.d.layers);
     drive.d.usage_weight = 1.0f;
     ver.set_taps_hook(nullptr);
     if (!ran || drive.d.failed) {

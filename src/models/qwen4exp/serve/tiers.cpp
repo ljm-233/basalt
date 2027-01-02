@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/serve/usage_counts.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
+#include "basalt/models/qwen4exp/phase_shadow_trace.hpp"
 #include "residency_upload.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -208,8 +209,28 @@ void Engine::rank_ahead() {
     ahead_base_ = base;
     ahead_cap_ = xq_saturated ? base * (size_t) kSatBoost : base;
     ahead_satn_ = base * (size_t) kSatRatio;
+    namespace sh = basalt::core::phase_shadow;
+    const bool sh_on = sh::enabled() && slots_running_ <= 1 &&
+                       sh::candidate_scope_reason(
+                           multi_gpu, stages.empty(), xpeers.empty(), tp.active, peer.valid(), srcp == &src,
+                           src.mapped(), src.complement_ready(), host_res.size() == (size_t) sh::kResBits,
+                           drive.d.host_res == host_res.data()) == sh::CandOk &&
+                       g.n_layers == 40 && g.n_expert == 256 &&
+                       drive.d.usage.size() == (size_t) (40 * 256);
+    uint64_t sh_rid = 0, sh_ns = 0;
+    if (sh::enabled()) sh::ahead_receipt = {};
     ahead_in_.take(input);
+    if (sh_on) {
+        sh_rid = sh::next_decision_id();
+        sh_ns = sh::now();
+        sh::emit_rank_begin(sh_rid, "ahead", ba_win, ba_win + 1, sh_ns);
+    }
     ahead_sat_ = rank_swaps(input, ahead_across_, base, ahead_cap_, ahead_satn_, ahead_swaps_);
+    if (sh_on) {
+        sh::emit_rank_done(sh_rid, "ahead", ba_win, ba_win + 1, true, ahead_swaps_.size(), ahead_sat_, base,
+                           ahead_cap_, sh::now());
+        sh::ahead_receipt = {this, sh::current_request_epoch(), sh_rid, sh_ns, ba_win + 1};
+    }
     ahead_ready_ = true;
 }
 
@@ -348,18 +369,50 @@ bool Engine::xq_settle() {
 bool Engine::xq_round() {
     if (!xq_settle()) return false;
     const bool timing = basalt::core::diagnostics().decode_timing;
+    namespace sh = basalt::core::phase_shadow;
+    const bool sh_on = sh::enabled() && slots_running_ <= 1 &&
+                       sh::candidate_scope_reason(
+                           multi_gpu, stages.empty(), xpeers.empty(), tp.active, peer.valid(), srcp == &src,
+                           src.mapped(), src.complement_ready(), host_res.size() == (size_t) sh::kResBits,
+                           drive.d.host_res == host_res.data()) == sh::CandOk &&
+                       g.n_layers == 40 && g.n_expert == 256 &&
+                       drive.d.usage.size() == (size_t) (40 * 256);
     // The base share goes first, then the peer, then the extra swaps of a saturated round.
     const size_t base = (size_t) o.adapt_swaps;
     const size_t cap = xq_saturated ? base * (size_t) kSatBoost : base;
     const size_t saturation = base * (size_t) kSatRatio;
     const SwapRankInput input = rank_input();
-    if (ahead_ready_ && ahead_across_ == xq_across && ahead_base_ == base && ahead_cap_ == cap &&
-        ahead_satn_ == saturation && ahead_in_.matches(input)) {
+    const bool sh_reuse = ahead_ready_ && ahead_across_ == xq_across && ahead_base_ == base && ahead_cap_ == cap &&
+                          ahead_satn_ == saturation && ahead_in_.matches(input);
+    uint64_t sh_rid = 0, sh_ns = 0;
+    const bool sh_known_reuse = sh_on && sh_reuse && sh::ahead_receipt.valid_for(this, sh::current_request_epoch(), ba_win);
+    if (sh_on) {
+        sh_rid = sh_known_reuse ? sh::ahead_receipt.id : sh::next_decision_id();
+        sh::plan_begin(this, ba_win, sh_rid);
+        if (!sh_reuse) {
+            sh_ns = sh::now();
+            sh::emit_rank_begin(sh_rid, "round", ba_win, ba_win, sh_ns);
+        }
+    }
+    if (sh_reuse) {
         ranked_swaps_.swap(ahead_swaps_);
         xq_saturated = ahead_sat_;
         ++ba_ahead;
+        if (sh_on) sh::emit_rank_reuse(sh_rid, ba_win, sh_known_reuse ? sh::ahead_receipt.decision_ns : 0, sh::now(), ranked_swaps_.size());
     } else {
         xq_saturated = rank_swaps(input, xq_across, base, cap, saturation, ranked_swaps_);
+        if (sh_on) sh::emit_rank_done(sh_rid, "round", ba_win, ba_win, true, ranked_swaps_.size(), xq_saturated,
+                                      base, cap, sh::now());
+    }
+    if (sh_on) {
+        sh::ahead_receipt = {};
+        if (ranked_swaps_.size() > sh::kMaxPlanItems) sh::plan.overflow = true;
+        const size_t lim = std::min(ranked_swaps_.size(), sh::kMaxPlanItems);
+        for (size_t i = 0; i < lim; ++i) {
+            const Swap& sw = ranked_swaps_[i];
+            sh::emit_rank_item(sh_rid, i, sw.layer, sw.in, sw.out, sw.lout, (double) sw.gain);
+        }
+        sh::plan.ranked = (int64_t) ranked_swaps_.size();
     }
     ahead_ready_ = false;
     const auto& swaps = ranked_swaps_;
@@ -427,7 +480,11 @@ bool Engine::xq_round() {
     };
     const size_t n_base = std::min(swaps.size(), base);
     for (size_t i = 0; i < n_base; ++i)
-        if (!plan(swaps[i])) { rollback_xq(); return false; }
+        if (!plan(swaps[i])) {
+            if (sh_on) sh::plan_fail(this, "plan_failed", (uint32_t) xq.size());
+            rollback_xq();
+            return false;
+        }
     for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
     std::vector<size_t> peer_takes;
     if (peer.valid()) {   // the peer tiers take the next most-routed CPU misses (not the ones moving to CUDA0)
@@ -440,6 +497,7 @@ bool Engine::xq_round() {
         std::string perr;
         if (!adapt_peers(r0, perr)) {
             basalt::log::error("basalt serve", "%s", perr.c_str());
+            if (sh_on) sh::plan_fail(this, "peer_adapt_failed", (uint32_t) xq.size());
             rollback_xq();
             return false;
         }
@@ -454,7 +512,11 @@ bool Engine::xq_round() {
     for (size_t i = n_base; i < swaps.size(); ++i) {
         if (std::binary_search(peer_takes.begin(), peer_takes.end(),
                                (size_t) swaps[i].layer * g.n_expert + swaps[i].in)) continue;
-        if (!plan(swaps[i])) { rollback_xq(); return false; }
+        if (!plan(swaps[i])) {
+            if (sh_on) sh::plan_fail(this, "plan_failed", (uint32_t) xq.size());
+            rollback_xq();
+            return false;
+        }
     }
     xq_swapped += (int64_t) xq.size();
     xq_noplace += (int64_t) n_noplace;
@@ -463,13 +525,41 @@ bool Engine::xq_round() {
                                          "%lld skipped (no eligible victim), %lld rejected (victim margin)",
                           (long long) xq.size(), (long long) n_noplace, (long long) n_novictim,
                           (long long) n_nomargin);
+    if (sh_on) {
+        sh::plan.noplace = (int64_t) n_noplace;
+        sh::plan.novictim = (int64_t) n_novictim;
+        sh::plan.nomargin = (int64_t) n_nomargin;
+    }
     if (!xq.empty()) {
         if (!record_event(adapt_ev, adapt_stream, 0, "adaptive tier event record")) {
             adapt_ok(false, "eviction event record");
+            if (sh_on) sh::plan_fail(this, "event_record_failed", (uint32_t) xq.size());
             rollback_xq();
             return false;
         }
         xq_stage = 1;
+        if (sh_on) {
+            for (const XSwap& x : xq)
+                sh::plan_add(this, x.layer, x.in, x.out, x.lout, x.slot, x.xchg, x.promo, x.p2p);
+            struct UsageRank { float score; int32_t layer, e; uint64_t bytes; };
+            UsageRank ur[sh::kMaxPlanItems];
+            size_t urn = 0;
+            for (const XSwap& x : xq) {
+                int fd = -1; uint64_t off = 0;
+                if (x.p2p || src.pinned(x.layer, x.in) || !src.file_extent(x.layer, x.in, fd, off) || fd < 0) continue;
+                if (urn >= sh::kMaxPlanItems) { sh::plan.overflow = true; break; }
+                ur[urn++] = {drive.d.usage[(size_t) x.layer * g.n_expert + x.in], x.layer, x.in,
+                             (uint64_t) lay.blob_size(x.layer, x.in)};
+            }
+            std::sort(ur, ur + urn, [](const UsageRank& a, const UsageRank& b) {
+                return a.score != b.score ? a.score > b.score
+                                          : (a.layer != b.layer ? a.layer < b.layer : a.e < b.e);
+            });
+            for (size_t i = 0; i < urn; ++i)
+                sh::emit_usage_rank(sh::plan.id, (uint32_t) i, ur[i].layer, ur[i].e, ur[i].bytes, (double) ur[i].score);
+        }
+    } else if (sh_on) {
+        sh::plan_end_empty(this);
     }
     for (float& v : drive.d.usage) v *= fast_decay;
     return true;
@@ -481,13 +571,21 @@ bool Engine::xq_advance(bool wait) {
     ba_join();   // the round's copies may still be queuing on the worker; this step reads and clears what they write
     if (xq_stage == 2) ver.flush_post_launch();
     const bool nowait = xq_stage == 2 && xq_words && !wait && !xq_word_failed;
-    if (!nowait && !adapt_ok(sync_event(adapt_ev, "adaptive advance sync"), "adaptive advance")) return false;
+    const auto sh_fail = [&](const char* reason, uint32_t unknown) noexcept {
+        if (basalt::core::phase_shadow::plan.open && basalt::core::phase_shadow::plan.engine == this)
+            basalt::core::phase_shadow::plan_fail(this, reason, unknown);
+    };
+    if (!nowait && !adapt_ok(sync_event(adapt_ev, "adaptive advance sync"), "adaptive advance")) {
+        sh_fail("advance_sync", (uint32_t) xq.size());
+        return false;
+    }
     if (xq_stage == 1) {
         const bool timing = basalt::core::diagnostics().decode_timing;
         // A failure after the eviction landings below must drop the round: re-entering stage 1 would
         // land them twice.  The victims are already non-resident and the incoming experts were never
         // marked resident, so dropping the bookkeeping leaves the CPU computing the incoming experts.
         auto drop_round = [&]() {
+            sh_fail("stage1_failed", (uint32_t) xq.size());
             adapt_ok(false, "adaptive round failed");
             xq.clear();
             xq_stage = 0;
@@ -602,6 +700,9 @@ bool Engine::xq_advance(bool wait) {
             if (!record_event(adapt_ev, adapt_stream, 0, "adaptive tier event record")) return drop_round();
             (void) cudaStreamQuery(adapt_stream);
         }
+        if (basalt::core::phase_shadow::plan.open && basalt::core::phase_shadow::plan.engine == this)
+            basalt::core::phase_shadow::plan_stage(this, "stage1_to_2", 1, 2, deferred, p2p,
+                                                   basalt::core::phase_shadow::now());
         xq_stage = 2;
         return true;
     }
@@ -611,7 +712,10 @@ bool Engine::xq_advance(bool wait) {
     // with the landed words the incoming experts are resident from the next window on while their copies land:
     // its gate/up launches wait for them, and what needs them done waits in xq_settle
     if (nowait && std::any_of(xq.begin(), xq.end(), [](const XSwap& x) { return x.p2p; }))
-        if (!sync_event(p2p_ev, "adaptive p2p sync")) return false;   // a promotion's peer slot is refilled below
+        if (!sync_event(p2p_ev, "adaptive p2p sync")) {   // a promotion's peer slot is refilled below
+            sh_fail("p2p_sync", (uint32_t) xq.size());
+            return false;
+        }
     for (size_t i = 0; i < xq.size(); ++i) {
         const XSwap& x = xq[i];
         const bool ok = i >= xq_copy_ok.size() || xq_copy_ok[i] != 0;
@@ -628,6 +732,7 @@ bool Engine::xq_advance(bool wait) {
         std::string perr;
         if (!ver.landed_need(xq_no, perr)) {
             basalt::log::error("basalt serve", "%s", perr.c_str());
+            sh_fail("landed_need", (uint32_t) xq.size());
             return false;
         }
         xq_unsettled = true;
@@ -641,6 +746,13 @@ bool Engine::xq_advance(bool wait) {
         if (!peer.reassign(x.layer, x.in, x.lout, x.out, srcp->blob(x.lout, x.out), perr))
             basalt::log::warn("basalt serve", "%s", perr.c_str());
     }
+    if (basalt::core::phase_shadow::plan.open && basalt::core::phase_shadow::plan.engine == this) {
+        namespace sh = basalt::core::phase_shadow;
+        const auto ns = sh::now();
+        const auto pc = sh::classify_publish(nowait, xq_word_failed, xq_copy_ok.size(), xq_copy_ok.data(), xq.size());
+        sh::plan_stage(this, "stage2_to_0", 2, 0, false, false, ns);
+        sh::plan_publish_end(this, pc, xq_copy_ok.data(), xq_copy_ok.size(), (uint32_t) xq.size(), ns);
+    }
     xq.clear();
     xq_copy_ok.clear();
     xq_word_failed = false;
@@ -649,6 +761,9 @@ bool Engine::xq_advance(bool wait) {
 }
 
 bool Engine::xq_drain() {
+    if (basalt::core::phase_shadow::enabled() && basalt::core::phase_shadow::plan.open &&
+        basalt::core::phase_shadow::plan.engine == this)
+        basalt::core::phase_shadow::plan_drain_event(this, xq_stage, basalt::core::phase_shadow::now());
     while (xq_stage != 0)
         if (!xq_advance(true)) return false;
     return xq_settle();
