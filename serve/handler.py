@@ -408,7 +408,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.svc.monitor.json(code, obj)
             if self.sse_open:
                 return self._stream_error(obj)
-            body = json.dumps(obj, ensure_ascii=False).encode()
+            body = json.dumps(obj, ensure_ascii=False, allow_nan=False).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self._cors()

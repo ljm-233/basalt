@@ -505,13 +505,64 @@ void ExpertPool::drain(int id, uint32_t epoch) {
                 // every gate/up task is claimed before any down task, so this waits only for tasks already running;
                 // the wait would leave the memory bus idle, so it first pulls this part's down rows into the cache
                 const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
-                if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
+                // Optional sparse observation only. Inspect the current epoch after a successful claim;
+                // no task is moved, reserved, or run early. The hash avoids sampling only fixed layer residues.
+                static const bool iq_observe = core::exp_flag("iq_ready_observe", 0) == 1.0;
+                const auto iq_fmt = [](const NativeFmt& q) {
+                    return q.gu_type == GGML_TYPE_IQ3_XXS && q.up_type == GGML_TYPE_IQ3_XXS &&
+                           q.d_type == GGML_TYPE_IQ4_NL && q.n_embd == 2048 && q.n_ff == 512 &&
+                           !q.down_sectors && !q.sparse_down;
+                };
+                const uint32_t sample_key = epoch * 0x9e3779b9u;
+                bool observe = iq_observe && part == 0 && (sample_key >> 27) == 0 &&
+                               mode == 8 && n_groups_ == 0 && !fused_stq_ && n >= 2 && n <= 8 && iq_fmt(*nfmt_);
+                for (int x = 0; observe && x < n; ++x)
+                    observe = mjobs_[x].nt == 1 && iq_fmt(mjobs_[x].fmt ? *mjobs_[x].fmt : *nfmt_);
+                using ObserveClock = std::chrono::steady_clock;
+                using ObserveNs = std::chrono::nanoseconds;
+                const auto ns = [](auto a, auto b) { return std::chrono::duration_cast<ObserveNs>(b - a).count(); };
+                // A changing head means the observation is inconclusive: claims may have overtaken our scan.
+                // Even a stable head is an instantaneous observation, not permission to claim a task.
+                const auto pending_ready = [&]() {
+                    const uint64_t h = head_.load(std::memory_order_acquire);
+                    if ((uint32_t)(h >> 32) != epoch) return -1;
+                    const int next = (int)(h & 0xffffu), end = (int)((h >> 16) & 0xffffu);
+                    if (next < n * pg || end != n * (pg + pd)) return -1;
+                    int ready_parts = 0;
+                    for (int x = 0; x < n; ++x) if (x != e &&
+                            fused_[(size_t)x].ready.load(std::memory_order_acquire) != 0) {
+                        const int lo = n * pg + x * pd, hi = lo + pd;
+                        ready_parts += (std::max)(0, hi - (std::max)(lo, next));
+                    }
+                    if (head_.load(std::memory_order_acquire) != h ||
+                        fused_[(size_t)e].ready.load(std::memory_order_acquire) != 0) return -1;
+                    return ready_parts;
+                };
+                const bool unready = fused_[(size_t)e].ready.load(std::memory_order_acquire) == 0;
+                int entry_ready = -1, wait_ready_parts = -1;
+                int64_t prefetch_ns = 0, wait_ns = 0, wait_start_ns = 0;
+                if (unready) {
+                    if (observe) entry_ready = pending_ready();
+                    const auto prefetch_begin = observe ? ObserveClock::now() : ObserveClock::time_point{};
                     if (!jf.sparse_down)
                         prefetch_until_ready(e, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row,
                                              (size_t) (r1 - r0) * jf.d_row);
-                    if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) wait_ready(e);
+                    if (observe) prefetch_ns = ns(prefetch_begin, ObserveClock::now());
+                    if (fused_[(size_t)e].ready.load(std::memory_order_acquire) == 0) {
+                        if (observe) wait_ready_parts = pending_ready();
+                        const auto wait_begin = observe ? ObserveClock::now() : ObserveClock::time_point{};
+                        wait_ready(e);
+                        if (observe) {
+                            wait_start_ns = std::chrono::duration_cast<ObserveNs>(wait_begin.time_since_epoch()).count();
+                            wait_ns = ns(wait_begin, ObserveClock::now());
+                        }
+                    }
                 }
                 native_down_range(e, r0, r1);
+                if (observe)
+                    basalt::log::info("basalt iq ready", "epoch=%u expert=%d n=%d pg=%d pd=%d unready=%d entry_ready_parts=%d wait_ready_parts=%d prefetch_ns=%lld pure_wait_ns=%lld pure_wait_start_ns=%lld",
+                        epoch, e, n, pg, pd, (int)unready, entry_ready, wait_ready_parts,
+                        (long long)prefetch_ns, (long long)wait_ns, (long long)wait_start_ns);
             }
         }
         done_.fetch_add(1, std::memory_order_release);
@@ -662,7 +713,17 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     // Q5_K and Q6_K also benefit from shorter tails on hybrid CPUs when both projections use the AVX2 K-quant kernel.
     const auto fine_kq = [](int type) { return type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K; };
     const bool hybrid_kq = topo_.is_hybrid && cpu_avx2_ok() && !cpu_avx512_ok() && fine_kq(f.gu_type) && fine_kq(f.d_type);
-    const int tpt = any_exl3 || hybrid_kq ? 16 : (cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2);
+    const auto iq_single_fmt = [](const NativeFmt& q) {
+        return q.gu_type == GGML_TYPE_IQ3_XXS && q.up_type == GGML_TYPE_IQ3_XXS &&
+               q.d_type == GGML_TYPE_IQ4_NL && q.n_embd == 2048 && q.n_ff == 512 &&
+               !q.down_sectors && !q.sparse_down;
+    };
+    bool hybrid_iq = topo_.is_hybrid && cpu_avx2_ok() && !cpu_avx512_ok() &&
+                     n_groups_ == 0 && nb > 0 && nb <= 8 && iq_single_fmt(f);
+    for (int e = 0; hybrid_iq && e < nb; ++e)
+        hybrid_iq = jobs[e].nt == 1 && (!jobs[e].fmt || iq_single_fmt(*jobs[e].fmt));
+    const int tpt = any_exl3 || hybrid_kq ? 16 :
+                    hybrid_iq ? 12 : (cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2);
     // One batch for the whole layer: an expert's down rows start once its own gate/up rows are done and quantized,
     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.
     // The share of tasks follows the share of bytes of the two projections.

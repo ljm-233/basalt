@@ -257,6 +257,9 @@ class Tokenizer:
     # Runs of letters or whitespace can span the request. Bound both the retained
     # string and its token list (at most four byte tokens per character).
     PIECE_CACHE_CHARS = 128
+    SPACE_CACHE_CHARS = 4096
+    SPACE_CACHE_MAX = 512
+    SPACE_CACHE_IDS = 64
 
     # The scans here and in _encode_matching pass concurrent=False: regex otherwise gives the GIL up and takes it back
     # around every match, and a match is one short word, so threads that encode at the same time mostly wait for it.
@@ -289,6 +292,16 @@ class Tokenizer:
             if got is not None:
                 out.extend(got)
                 continue
+            # A complete ASCII-space piece has a unique length; keep long keys as integers.
+            n = len(piece)
+            space_cache = None
+            if (self.PIECE_CACHE_MAX > 0 and self.SPACE_CACHE_MAX > 0 and self.PIECE_CACHE_CHARS < n <= self.SPACE_CACHE_CHARS
+                    and piece[0] == " " and piece[-1] == " " and piece.count(" ") == n):
+                space_cache = self.__dict__.setdefault("_space_ids", {})
+                got = space_cache.get(n)
+                if got is not None:
+                    out.extend(got)
+                    continue
             if self.sentencepiece:
                 got = [self.ids[t] for t in self._bpe(self._spm_symbols(piece))]
             else:
@@ -302,8 +315,12 @@ class Tokenizer:
                     if i is None:
                         raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
                     got.append(i)
-            if len(piece) <= self.PIECE_CACHE_CHARS and len(cache) < self.PIECE_CACHE_MAX:
-                cache[piece] = got
+            # The original zero-cache switch and total entry budget cover both stores.
+            if len(cache) + len(self.__dict__.get("_space_ids", ())) < self.PIECE_CACHE_MAX:
+                if n <= self.PIECE_CACHE_CHARS:
+                    cache[piece] = got
+                elif space_cache is not None and len(got) <= self.SPACE_CACHE_IDS and len(space_cache) < self.SPACE_CACHE_MAX:
+                    space_cache[n] = tuple(got)
             out.extend(got)
         return out
 

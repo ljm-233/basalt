@@ -17,7 +17,7 @@ from serve.api.structured import anthropic_format, check_format
 from serve.prompt import CTX_SLACK, PromptText, primed
 from serve.protocol import InputStream, StreamingInput
 from serve.util.text import stop_strings
-from serve.handler_body import _checked_max_tokens
+from serve.handler_body import _checked_max_tokens, _finite_float, _reject_constant
 
 
 def stream_request(handler):
@@ -29,7 +29,7 @@ def stream_request(handler):
     if first is None:
         raise ValueError("the request object is the body's first line")
     try:
-        req = json.loads(first)
+        req = json.loads(first, parse_float=_finite_float, parse_constant=_reject_constant)
     except ValueError:
         raise ValueError("the request line is not valid JSON") from None
     if not isinstance(req, dict):
@@ -47,7 +47,7 @@ def _chunks_of(lines):
         if not line:
             continue
         try:
-            obj = json.loads(line)
+            obj = json.loads(line, parse_float=_finite_float, parse_constant=_reject_constant)
         except ValueError:
             raise ValueError("an input line is not valid JSON") from None
         if not isinstance(obj, dict):
