@@ -56,6 +56,56 @@ class RetireCase(unittest.TestCase):
         self.assertIn("timed out", eng.silent_note)
         self.assertEqual(eng.stopped, ["kill", "wait"])   # killed, then waited on: not left holding VRAM
 
+    def test_old_timeout_does_not_retire_replacement(self):
+        eng, lines = self._engine([])
+        old = eng._run
+        replacement, new_lines = self._engine([("line", "ENC OK 1 2 2 5")])
+
+        def restart_during_read(timeout=0.0):
+            eng._run = replacement._run
+            raise queue.Empty
+
+        lines.get = restart_during_read
+        with self.assertRaises(EngineDied):
+            eng._encode("ENC img out", 1, "image", timeout=0.01)
+        self.assertFalse(replacement.ended)
+        self.assertEqual(replacement.stopped, [])
+        self.assertEqual(new_lines.script, [("line", "ENC OK 1 2 2 5")])
+        self.assertTrue(old.ended)
+
+    def test_old_encode_does_not_consume_replacement_reply(self):
+        eng, lines = self._engine([])
+        replacement, new_lines = self._engine([("line", "ENC OK 1 2 2 5")])
+
+        def restart_with_old_reply(timeout=0.0):
+            eng._run = replacement._run
+            return "ENC OK 1 2 2 5"
+
+        lines.get = restart_with_old_reply
+        with self.assertRaises(EngineDied):
+            eng._encode("ENC img out img2 out2", 2, "image", timeout=0.2)
+        self.assertEqual(new_lines.script, [("line", "ENC OK 1 2 2 5")])
+        self.assertFalse(replacement.ended)
+
+    def test_restart_while_waiting_for_control_sends_no_encode(self):
+        eng, old_lines = self._engine([])
+        replacement, new_lines = self._engine([("line", "ENC OK 1 2 2 5")])
+        eng.batch = 1
+        released = []
+
+        def take_control(*args):
+            eng._run = replacement._run
+            yield None
+
+        eng._take_control = take_control
+        eng._release_control = lambda: released.append(True)
+        with self.assertRaises(EngineDied):
+            eng._encode("ENC img out", 1, "image", timeout=0.2)
+        self.assertEqual(old_lines.commands, [])
+        self.assertEqual(new_lines.commands, [])
+        self.assertEqual(released, [True])
+        self.assertFalse(replacement.ended)
+
     def test_a_late_reply_never_reaches_the_next_command(self):
         eng, lines = self._engine([("empty",)])
         with self.assertRaises(EngineDied):

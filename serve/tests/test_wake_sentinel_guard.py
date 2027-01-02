@@ -22,11 +22,17 @@ class WakeSentinelGuardTest(unittest.TestCase):
         for line in lines:
             eng.lines.put(line)
         eng.sent = []
-        eng._send = eng.sent.append
+        eng.targets = []
+
+        def send(line, *, target=None):
+            eng.targets.append(target)
+            eng.sent.append(line)
+
+        eng._send = send
         eng.info = {}
         eng.batch = 0
         eng.alive = lambda: True
-        eng._retire = lambda why: None
+        eng._retire = lambda why, run=None: None
         return eng
 
     def test_vram_command_skips_a_stray_wake(self):
@@ -40,6 +46,7 @@ class WakeSentinelGuardTest(unittest.TestCase):
         got = eng._encode("ENC /img /out", 2, "image", 5.0)
         self.assertEqual(got, ["OK 3 640 480 12", "OK 2 320 240 9"])   # line[4:]: the OK prefix stays
         self.assertEqual(eng.sent, ["ENC /img /out"])
+        self.assertEqual(eng.targets, [(eng._run.proc, eng._run.wlock)])
 
     def test_the_detach_race_leaves_the_stray_the_guard_exists_for(self):
         """Reproduces the detach-race interleaving deterministically: set() copies the callback list under the

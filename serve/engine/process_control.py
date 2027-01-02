@@ -431,14 +431,15 @@ class EngineControl:
         `OK <groups> <nx> <ny> <ms> <time,...>` line. As encode_images otherwise."""
         return self._encode(f"ENCV {_enc_path(video)} {_enc_path(out)} {words}".rstrip(), 1, "video", timeout)[0]
 
-    def _retire(self, why: str) -> None:
+    def _retire(self, why: str, run=None) -> None:
         """End the engine after an encode timeout: a late reply leaves the command stream unsafe to
         reuse, so the next request restarts a fresh one; the child is stopped now, not left holding
         the VRAM the restart needs."""
-        self.ended = True
-        proc = self.proc
-        if proc is not None and proc.poll() is None and not self.silent_note:   # a live child: retirement is the cause
-            self.silent_note = why + "; the engine was retired"
+        run = self._run if run is None else run
+        run.ended = True
+        proc = run.proc
+        if proc is not None and proc.poll() is None and not run.silent_note:   # a live child: retirement is the cause
+            run.silent_note = why + "; the engine was retired"
             try:
                 proc.kill()
                 proc.wait(timeout=20)                   # restart()/close() handles one still exiting
@@ -446,6 +447,7 @@ class EngineControl:
                 pass
 
     def _encode(self, command: str, replies: int, what: str, timeout: float | None) -> list[str]:
+        run = self._run
         if not self.alive():
             raise EngineDied("the engine is not running")
         timeout = self.ENC_TIMEOUT_S if timeout is None else timeout
@@ -458,15 +460,19 @@ class EngineControl:
             except StopIteration:
                 have_ctl = True
         try:
-            self._send(command)
+            if self._run is not run:
+                raise EngineDied("the engine restarted before the vision command was sent")
+            self._send(command, target=(run.proc, run.wlock))
             deadline = time.monotonic() + timeout
             got: list[str] = []
             while len(got) < replies:
                 try:
-                    line = self.lines.get(timeout=max(0.1, deadline - time.monotonic()))
+                    line = run.lines.get(timeout=max(0.1, deadline - time.monotonic()))
                 except queue.Empty:
-                    self._retire(f"the {what} command timed out")
+                    self._retire(f"the {what} command timed out", run)
                     raise EngineDied(f"the engine did not answer the {what} command") from None
+                if self._run is not run:
+                    raise EngineDied("the engine restarted during the vision command")
                 if line is _WAKE:
                     continue
                 if line is None:
@@ -477,7 +483,7 @@ class EngineControl:
                 if line.startswith("ENC OK "):
                     got.append(line[4:])
                 elif time.monotonic() > deadline:
-                    self._retire(f"the {what} command timed out")
+                    self._retire(f"the {what} command timed out", run)
                     raise EngineDied(f"the engine did not answer the {what} command")
             return got
         finally:
