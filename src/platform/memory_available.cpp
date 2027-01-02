@@ -3,6 +3,8 @@
 // RAM guard.
 #include "memory_internal.hpp"
 
+#include <system_error>
+
 namespace basalt::platform {
 
 namespace {
@@ -258,9 +260,15 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
     auto visible_group = [](const std::filesystem::path& top, const std::string& rel) {
         const std::string sub = rel.substr(rel.rfind('/', 0) == 0 ? 1 : 0);
         if (sub.empty()) return top;
-        auto path = (top / sub).lexically_normal();
-        if (path.string().rfind(top.string(), 0) != 0 || !std::filesystem::is_directory(path)) return top;
-        return path;
+        // A namespace-relative path can point outside the visible hierarchy.
+        auto group = std::filesystem::path(sub).lexically_normal();
+        if (group.empty() || group.is_absolute() || *group.begin() == "..") return top;
+        if (group.filename().empty()) group = group.parent_path();
+        if (group == ".") return top;
+        const auto path = (top / group).lexically_normal();
+        std::error_code ec;
+        const bool ok = std::filesystem::is_directory(path, ec);
+        return !ec && ok ? path : top;
     };
     auto account = [&](uint64_t cap, uint64_t room, uint64_t raw_room, const auto& path, bool leaf, const char* metric) {
         if (sample) sample->limited_by(room, bytes, metric, path, leaf);

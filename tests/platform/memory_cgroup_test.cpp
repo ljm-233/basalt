@@ -68,6 +68,31 @@ int cgroup_reserve_cases() {
         check(v1 ? "v1 namespace root" : "v2 namespace root",
               host_available_memory(m, (dir / "meminfo").string(), (dir / "self").string(), root.string()) &&
                   ram_usable(m, gib(32)) == gib(58));
+#if defined(__linux__)
+        const auto top = v1 ? root / "memory" : root;
+        const auto sibling = top.parent_path() / (top.filename().string() + "-other");
+        fs::create_directory(sibling);
+        set_limit(sibling, 13);
+        const auto probe_root = [&](const std::string& group) {
+            std::ofstream(dir / "self") << (v1 ? "5:memory:/" : "0::/") << group << "\n";
+            HostMemory fallback;
+            try {
+                return host_available_memory(fallback, (dir / "meminfo").string(), (dir / "self").string(),
+                                             root.string()) &&
+                       fallback.cgroup_limit == gib(72) && fallback.cgroup_available == gib(60) &&
+                       ram_usable(fallback, gib(32)) == gib(58);
+            } catch (const fs::filesystem_error&) {
+                return false;
+            }
+        };
+        check(v1 ? "v1 outside namespace" : "v2 outside namespace",
+              probe_root("../" + sibling.filename().string()));
+        check(v1 ? "v1 lookup error" : "v2 lookup error", probe_root(std::string(4096, 'x')));
+        check(v1 ? "v1 hidden group" : "v2 hidden group", probe_root("missing/leaf"));
+        check(v1 ? "v1 normalized root" : "v2 normalized root", probe_root("slice/.."));
+        fs::create_symlink("loop", top / "loop");
+        check(v1 ? "v1 symlink loop" : "v2 symlink loop", probe_root("loop"));
+#endif
     }
     // The ZFS cache gives back its evictable buffers down to its minimum size, and MemAvailable leaves them out.
     {
